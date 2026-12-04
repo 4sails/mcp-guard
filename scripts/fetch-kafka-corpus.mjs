@@ -33,7 +33,7 @@ function trimText(val) {
 
 async function fetchJson(url) {
   const res = await fetch(url, {
-    headers: { "User-Agent": "mcp-guard-corpus-builder/0.2 (https://github.com/cbip191/mcp-guard)" },
+    headers: { "User-Agent": "mcp-guard-corpus-builder/0.2 (https://github.com/4sails/mcp-guard)" },
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${url}`);

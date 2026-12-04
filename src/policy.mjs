@@ -16,7 +16,7 @@ const CUSTOM_RULE_ID_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 const ALLOWED_TOP_KEYS = new Set(["$schema", "tools", "redaction", "injection"]);
 const SCHEMA_URL =
-  "https://raw.githubusercontent.com/cbip191/mcp-guard/main/mcp-guard.schema.json";
+  "https://raw.githubusercontent.com/4sails/mcp-guard/main/mcp-guard.schema.json";
 
 export const POLICY_PRESETS = Object.freeze(["default", "github", "jira", "slack", "strict"]);
 

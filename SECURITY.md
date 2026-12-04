@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.4.x` | Yes       |
-| `< 0.4` | No        |
+| `1.x`   | Yes       |
+| `< 1.0` | No        |
 
 ## Reporting a Vulnerability
 
@@ -13,7 +13,7 @@
 
 Report vulnerabilities privately through GitHub Security Advisories:
 
-- **Private Advisory Form:** https://github.com/cbip191/mcp-guard/security/advisories/new
+- **Private Advisory Form:** https://github.com/4sails/mcp-guard/security/advisories/new
 
 We aim to acknowledge reports within **72 hours** and provide an initial severity assessment and remediation timeline shortly after.
 

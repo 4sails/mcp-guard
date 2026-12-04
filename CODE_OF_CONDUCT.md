@@ -34,7 +34,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the repository maintainer (`@cbip191`) via GitHub Private Security Advisories (https://github.com/cbip191/mcp-guard/security/advisories/new). All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the repository maintainer (`@cbip191`) via GitHub Private Security Advisories (https://github.com/4sails/mcp-guard/security/advisories/new). All complaints will be reviewed and investigated promptly and fairly.
 
 ## Attribution
 

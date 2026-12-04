@@ -77,6 +77,16 @@ export function runBenchmark() {
   const latenciesMs = [];
   let totalBytes = 0;
 
+  // Warm up V8 JIT on a few frames before measuring p50/p95/p99 latency
+  for (let w = 0; w < Math.min(5, kafkaRows.length); w++) {
+    inspectFrame(JSON.stringify({ jsonrpc: "2.0", id: kafkaRows[w].id, result: kafkaRows[w] }), "mcp->agent", {
+      redactPii: false,
+      taintUntrusted: true,
+      blockInjections: false,
+      injectionThreshold: "medium",
+    });
+  }
+
   for (const row of kafkaRows) {
     const rpc = JSON.stringify({ jsonrpc: "2.0", id: row.id, result: row });
     totalBytes += Buffer.byteLength(rpc, "utf8");
