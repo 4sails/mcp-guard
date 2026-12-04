@@ -145,6 +145,7 @@ export interface InjectionAlert {
   tier: RuleTier;
   path: string;
   snippet: string;
+  inKey?: boolean;
 }
 
 export interface DetectInjectionOptions {

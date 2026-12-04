@@ -7,20 +7,94 @@ import { performance } from "node:perf_hooks";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 
 const ALLOWED_REGEX_FLAGS = new Set(["g", "i", "m", "s", "u"]);
-const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*]/;
 const REDOS_PROBES = [
   `${"a".repeat(22)}!`,
+  `${"A".repeat(22)}!`,
   `${"0".repeat(22)}!`,
+  `${"aA0_".repeat(6)}!`,
   `${"a-".repeat(12)}!`,
-  `${"ab".repeat(12)}!`,
+  `${" ".repeat(22)}!`,
 ];
 const MAX_SAFE_REGEX_LEN = 2048;
 const MAX_SAFE_PROBE_MS = 20;
 
+function readQuantifierRepeat(pattern, startIdx) {
+  const ch = pattern[startIdx];
+  if (ch === "+" || ch === "*") {
+    return { isRepeating: true, nextIdx: startIdx + 1 };
+  }
+  if (ch === "{") {
+    const closeIdx = pattern.indexOf("}", startIdx + 1);
+    if (closeIdx !== -1) {
+      const body = pattern.slice(startIdx + 1, closeIdx);
+      const m = body.match(/^(\d+)(?:,(\d*))?$/);
+      if (m) {
+        const min = Number.parseInt(m[1], 10);
+        const max = m[2] === undefined ? min : m[2] === "" ? Infinity : Number.parseInt(m[2], 10);
+        return { isRepeating: max > 1, nextIdx: closeIdx + 1 };
+      }
+    }
+  }
+  return { isRepeating: false, nextIdx: startIdx };
+}
+
+function assertNoCatastrophicPattern(pattern) {
+  const stack = [{ hasQuantifier: false }];
+  let inCharClass = false;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!inCharClass && next) {
+        if ((next >= "1" && next <= "9") || next === "k") {
+          throw new Error("Unsafe regex rejected: backreferences risk ReDoS backtracking.");
+        }
+      }
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      stack.push({ hasQuantifier: false });
+      continue;
+    }
+    if (ch === ")") {
+      const closed = stack.length > 1 ? stack.pop() : { hasQuantifier: false };
+      const q = readQuantifierRepeat(pattern, i + 1);
+      if (q.isRepeating) {
+        if (closed.hasQuantifier) {
+          throw new Error(
+            "Unsafe regex rejected: nested repeating quantifiers risk ReDoS backtracking."
+          );
+        }
+        stack[stack.length - 1].hasQuantifier = true;
+        i = q.nextIdx - 1;
+      } else if (closed.hasQuantifier) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+      continue;
+    }
+
+    const q = readQuantifierRepeat(pattern, i);
+    if (q.isRepeating) {
+      stack[stack.length - 1].hasQuantifier = true;
+      i = q.nextIdx - 1;
+    }
+  }
+}
+
 /**
  * Compiles a user-supplied regex string with strict syntax, flag, and ReDoS safety checks.
- * Rejects invalid patterns, unsupported flags, nested unbounded quantifiers, and patterns
- * exhibiting super-linear backtracking on adversarial probes.
+ * Rejects invalid patterns, unsupported flags, backreferences, nested repeating quantifiers,
+ * and patterns exhibiting super-linear backtracking on adversarial probes.
  */
 export function compileSafeRegex(pattern, flags = "", options = {}) {
   const { requireGlobal = false, maxProbeMs = MAX_SAFE_PROBE_MS } = options;
@@ -45,9 +119,7 @@ export function compileSafeRegex(pattern, flags = "", options = {}) {
   if (requireGlobal) flagSet.add("g");
   else flagSet.delete("g");
 
-  if (NESTED_QUANTIFIER_RE.test(pattern)) {
-    throw new Error("Unsafe regex rejected: nested unbounded quantifiers risk ReDoS backtracking.");
-  }
+  assertNoCatastrophicPattern(pattern);
 
   const normalizedFlags = [...flagSet].sort().join("");
   let compiled;
@@ -160,6 +232,10 @@ export function isValidIban(value) {
 
 const JSON_RPC_ENVELOPE_KEYS = new Set(["jsonrpc", "id", "method"]);
 const SCHEMA_METADATA_KEYS = new Set(["$schema", "$id", "$ref"]);
+const SAFE_SCHEMA_URI_RE =
+  /^(?:#\/[A-Za-z0-9_~/%.-]*|https?:\/\/(?:json-schema\.org|raw\.githubusercontent\.com\/4sails\/mcp-guard\/)[^\s@]*)$/;
+const BASIC_AUTH_PLACEHOLDER_RE =
+  /^(?:user(?:name)?|pass(?:word)?|pwd|token|secret|example|changeme|your[_-]|xxx+|\*+)$/i;
 
 const SENSITIVE_KEY_NAME_RE =
   /(?:^|[_\-.])(?:api[_-]?key|apikey|api[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?token|signing[_-]?secret|signing[_-]?key|webhook[_-]?secret|encryption[_-]?key|master[_-]?key|private[_-]?key|password|passwd|pwd|db[_-]?pass(?:word)?|secret|token|credential)(?:$|[_\-.])/i;
@@ -278,7 +354,7 @@ export const SECRET_RULES = [
   {
     id: "ATLASSIAN_API_TOKEN",
     severity: "critical",
-    pattern: /\bAT[A-Z]TT3x[A-Za-z0-9_=-]{20,256}\b/g,
+    pattern: /\bAT[A-Z]TT3x[A-Za-z0-9_=-]{20,256}(?![A-Za-z0-9_=-])/g,
   },
   {
     id: "GEMINI_API_KEY",
@@ -375,6 +451,19 @@ export const SECRET_RULES = [
       /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver):\/\/[^:\s"'\\]*:[^@\s"'\\]+@[^\s"'\\<>)\]},;]+/gi,
   },
   {
+    id: "HTTP_BASIC_AUTH_URI",
+    severity: "critical",
+    pattern:
+      /\bhttps?:\/\/[^:\s"'\\/@]{1,64}:[^@\s"'\\/]{6,128}@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}(?::\d{1,5})?(?:\/[^\s"'\\<>)\]},;]*)?/gi,
+    validate: (match) => {
+      const credPart = match.replace(/^https?:\/\//i, "").split("@")[0] || "";
+      const colonIdx = credPart.indexOf(":");
+      if (colonIdx === -1) return false;
+      const pass = credPart.slice(colonIdx + 1);
+      return !BASIC_AUTH_PLACEHOLDER_RE.test(pass);
+    },
+  },
+  {
     id: "JWT_TOKEN",
     severity: "high",
     pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
@@ -382,7 +471,7 @@ export const SECRET_RULES = [
   {
     id: "BEARER_TOKEN",
     severity: "high",
-    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/g,
+    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])/g,
   },
   {
     id: "HIGH_ENTROPY_SECRET",
@@ -451,9 +540,7 @@ function normalizeCustomRules(customRules) {
     if (!r || typeof r !== "object" || typeof r.id !== "string" || !r.id) continue;
     let compiled;
     if (r.pattern instanceof RegExp) {
-      compiled = r.pattern.global
-        ? r.pattern
-        : new RegExp(r.pattern.source, `${r.pattern.flags}g`);
+      compiled = compileSafeRegex(r.pattern.source, r.pattern.flags, { requireGlobal: true });
     } else if (typeof r.pattern === "string") {
       compiled = compileSafeRegex(r.pattern, r.flags ?? "", { requireGlobal: true });
     } else {
@@ -475,7 +562,7 @@ function normalizeAllowPatterns(allowPatterns) {
   for (let i = 0; i < allowPatterns.length; i++) {
     const entry = allowPatterns[i];
     if (entry instanceof RegExp) {
-      out.push(entry.global ? new RegExp(entry.source, entry.flags.replace(/g/g, "")) : entry);
+      out.push(compileSafeRegex(entry.source, entry.flags, { requireGlobal: false }));
     } else if (typeof entry === "string" && entry.length > 0) {
       out.push(compileSafeRegex(entry, "", { requireGlobal: false }));
     }
@@ -745,8 +832,13 @@ export function redactPayload(value, options = {}) {
           continue;
         }
 
-        // Preserve JSON Schema structural URI/ref metadata ($schema, $id, $ref)
-        if (normalized.skipEnvelope && SCHEMA_METADATA_KEYS.has(k) && typeof v === "string") {
+        // Preserve verified safe JSON Schema URI/pointer metadata ($schema, $id, $ref)
+        if (
+          normalized.skipEnvelope &&
+          SCHEMA_METADATA_KEYS.has(k) &&
+          typeof v === "string" &&
+          SAFE_SCHEMA_URI_RE.test(v)
+        ) {
           out[k] = v;
           continue;
         }

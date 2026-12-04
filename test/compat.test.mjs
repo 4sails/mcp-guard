@@ -134,15 +134,21 @@ test("resolveSpawnSpec handles Windows npx/.cmd shims safely while leaving Unix 
   assert.deepEqual(winNode.options, {});
 
   const winNpx = resolveSpawnSpec("npx", ["-y", "@modelcontextprotocol/server-filesystem", "C:\\My Docs\\dir"], "win32");
-  assert.ok(winNpx.command.toLowerCase().endsWith("cmd.exe"));
-  assert.equal(winNpx.args[0], "/d");
-  assert.equal(winNpx.args[1], "/s");
-  assert.equal(winNpx.args[2], "/c");
-  assert.ok(winNpx.args[3].includes("npx.cmd"));
-  assert.ok(winNpx.args[3].includes("@modelcontextprotocol/server-filesystem"));
-  assert.ok(winNpx.args[3].includes('"C:\\My Docs\\dir"'));
-  assert.equal(winNpx.options.windowsVerbatimArguments, true);
   assert.equal(winNpx.options.windowsHide, true);
+  if (winNpx.command.toLowerCase().endsWith("cmd.exe")) {
+    assert.equal(winNpx.args[0], "/d");
+    assert.equal(winNpx.args[1], "/s");
+    assert.equal(winNpx.args[2], "/c");
+    assert.ok(winNpx.args[3].includes("npx.cmd"));
+    assert.ok(winNpx.args[3].includes("@modelcontextprotocol/server-filesystem"));
+    assert.ok(winNpx.args[3].includes('"C:\\My Docs\\dir"'));
+    assert.equal(winNpx.options.windowsVerbatimArguments, true);
+  } else {
+    // On Windows where bundled npx-cli.js exists, resolves directly to node without cmd.exe
+    assert.equal(winNpx.command, process.execPath);
+    assert.ok(winNpx.args[0].endsWith("npx-cli.js"));
+    assert.ok(winNpx.args.includes("C:\\My Docs\\dir"));
+  }
 });
 
 test("Windows live .cmd shim execution through mcp-guard proxy works end-to-end", {
