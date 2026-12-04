@@ -7,7 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Security
+- **Per-session HTTP PII vault & pending-call isolation (`src/http-proxy.mjs`, `src/proxy-core.mjs`):** Partitioned `http-proxy` PII pseudonymizers and `pendingCalls` by `Mcp-Session-Id` with bounded LRU + TTL eviction (clearing on `DELETE`), preventing cross-session PII re-hydration leaks and concurrent audit ID collisions.
+- **Blocked HTTP 3xx SSRF redirects (`src/http-proxy.mjs`):** Switched all upstream `fetch` calls to `redirect: "manual"` so compromised upstreams cannot pivot to internal/metadata endpoints.
+- **Hardened `createFrameParser` `Content-Length` framing (`src/proxy.mjs`):** Enforced `MAX_HEADER_BYTES` on single-chunk headers, supported `Content-Type:` preceding `Content-Length:`, and emitted `TRUNCATED_FRAME` instead of forwarding truncated EOF bytes.
 - **Hardened Windows `resolveSpawnSpec` (`src/proxy.mjs`):** Rejected `\r`/`\n`/`\0` control characters on all platforms, resolved Windows `npx`/`npm` directly to their bundled `.js` CLI under `process.execPath` (`shell: false`), and rejected `"`/`%` on `.cmd`/`.bat` fallback shims to prevent `cmd.exe` argument injection.
+
+### Fixed
+- **HTTP proxy JSON-RPC batch replies, SSE UTF-8 streaming, clean shutdown & `GET`/`DELETE` audit (`src/http-proxy.mjs`, `src/proxy-core.mjs`):** Merged policy-denied replies in mixed JSON-RPC batches (JSON and SSE), switched `createSseParser` to `StringDecoder("utf8")`, closed active SSE/keep-alive connections cleanly in `close()`, inspected/audited non-empty `DELETE` & non-SSE `GET` responses, sanitized `stderr` telemetry control characters, and extracted shared `src/proxy-core.mjs`.
 - **Closed `$schema`/`$id`/`$ref` redaction bypass (`src/redact.mjs`):** Restricted metadata key preservation to verified safe JSON Schema URI/pointer shapes so secrets smuggled under `$ref`/`$id`/`$schema` are always redacted.
 - **Hardened `compileSafeRegex` ReDoS guard (`src/redact.mjs`):** Replaced single-regex heuristic with a parenthesis-depth scanner rejecting nested repeating quantifiers (`((a+))+`, `(a+){1,50}`) and backreferences, expanded adversarial probes, and validated programmatic `RegExp` inputs.
 - **Fixed Base64-padded `BEARER_TOKEN` / `ATLASSIAN_API_TOKEN` matching & added `HTTP_BASIC_AUTH_URI` (`src/redact.mjs`).**

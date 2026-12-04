@@ -9,8 +9,14 @@ import {
   taintUntrustedPayload,
   wrapUntrustedField,
 } from "./injection.mjs";
-import { buildAuditEntry, createAuditLogger } from "./audit.mjs";
 import { evaluateToolCallPolicy, getOutboundSecretSkipPaths, matchGlob } from "./policy.mjs";
+import {
+  resolveInspectOptions,
+  createPendingCallTracker,
+  openSafeAuditLogger,
+  createAuditRecorder,
+  sanitizeLogToken,
+} from "./proxy-core.mjs";
 
 const MAX_HEADER_BYTES = 8192;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB DoS cap
@@ -21,10 +27,11 @@ const SIGNAL_EXIT_CODES = {
 };
 
 const CONTENT_LENGTH_PREFIX = "content-length";
+const CONTENT_TYPE_PREFIX = "content-type";
 
-function isPartialContentLengthPrefix(str) {
+function isPartialHeaderPrefix(str) {
   const lower = str.toLowerCase();
-  return CONTENT_LENGTH_PREFIX.startsWith(lower);
+  return CONTENT_LENGTH_PREFIX.startsWith(lower) || CONTENT_TYPE_PREFIX.startsWith(lower);
 }
 
 /**
@@ -87,12 +94,12 @@ export function createFrameParser(onFrame, options = {}) {
         continue;
       }
 
-      // Detect Content-Length header framing (case-insensitive)
+      // Detect Content-Length (or Content-Type preceding Content-Length) header framing
       const probeLen = Math.min(buf.length, CONTENT_LENGTH_PREFIX.length + 1);
       const probe = buf.subarray(0, probeLen).toString("ascii");
       const lowerProbe = probe.toLowerCase();
 
-      if (lowerProbe.startsWith("content-length:")) {
+      if (lowerProbe.startsWith("content-length:") || lowerProbe.startsWith("content-type:")) {
         let sepIdx = buf.indexOf("\r\n\r\n");
         let sepLen = 4;
         if (sepIdx === -1) {
@@ -109,6 +116,13 @@ export function createFrameParser(onFrame, options = {}) {
             return;
           }
           return;
+        }
+
+        if (sepIdx > MAX_HEADER_BYTES) {
+          emitError({ code: "HEADER_TOO_LARGE", bytes: sepIdx, maxBytes: MAX_HEADER_BYTES });
+          buf = buf.subarray(sepIdx + sepLen);
+          discardingUntilNewline = true;
+          continue;
         }
 
         const headerText = buf.subarray(0, sepIdx).toString("ascii");
@@ -139,8 +153,8 @@ export function createFrameParser(onFrame, options = {}) {
         continue;
       }
 
-      // Wait if buffer could still become "Content-Length:" (no newline yet)
-      if (buf.length <= CONTENT_LENGTH_PREFIX.length && isPartialContentLengthPrefix(probe)) {
+      // Wait if buffer could still become "Content-Length:" or "Content-Type:" (no newline yet)
+      if (buf.length <= CONTENT_LENGTH_PREFIX.length && isPartialHeaderPrefix(probe)) {
         return;
       }
 
@@ -199,6 +213,12 @@ export function createFrameParser(onFrame, options = {}) {
         buf = Buffer.alloc(0);
         discardingUntilNewline = false;
         discardingBytesRemaining = 0;
+        expectedBytes = null;
+        return;
+      }
+      if (expectedBytes !== null && buf.length < expectedBytes) {
+        emitError({ code: "TRUNCATED_FRAME", bytes: buf.length, maxBytes: expectedBytes });
+        buf = Buffer.alloc(0);
         expectedBytes = null;
         return;
       }
@@ -621,12 +641,28 @@ export function inspectFrame(raw, direction, options = {}) {
     const allAlerts = [];
     const allPolicyRules = [];
     const allTaintedPaths = [];
+    const batchItems = [];
     let blockedCount = 0;
     let policyDeniedCount = 0;
     let taintedCount = 0;
 
     for (const item of parsed) {
       const res = inspectSingleJsonRpcMessage(item, direction, options);
+      const itemMethod =
+        item && typeof item === "object" && typeof item.method === "string" ? item.method : null;
+      const itemTool =
+        itemMethod === "tools/call" &&
+        item.params &&
+        typeof item.params === "object" &&
+        typeof item.params.name === "string"
+          ? item.params.name
+          : null;
+      const itemId =
+        item && typeof item === "object" && item.id !== undefined && item.id !== null
+          ? item.id
+          : null;
+      batchItems.push({ id: itemId, method: itemMethod, tool: itemTool, action: res.action });
+
       allFindings.push(...res.findings);
       allAlerts.push(...res.injectionAlerts);
       allPolicyRules.push(...res.policyRules);
@@ -662,6 +698,8 @@ export function inspectFrame(raw, direction, options = {}) {
       policyRules: allPolicyRules,
       taintedPaths: allTaintedPaths,
       unparseable: false,
+      isBatch: true,
+      batchItems,
       id: null,
       method: null,
       tool: null,
@@ -829,32 +867,6 @@ export function resolveSpawnSpec(command, args = [], platform = process.platform
  * - Audit telemetry is written strictly to stderr so stdout stays valid MCP JSON-RPC.
  */
 export function runStdioProxy(command, args = [], options = {}) {
-  const policy = options.policy ?? null;
-  const redactPii = options.redactPii ?? policy?.redaction?.redactPii ?? true;
-  const redactOutboundPii =
-    options.redactOutboundPii ?? policy?.redaction?.redactOutboundPii ?? false;
-  const rehydrateOutboundPii =
-    options.rehydrateOutboundPii ?? policy?.redaction?.rehydrateOutboundPii ?? false;
-  const pseudonymizePii =
-    options.pseudonymizePii ??
-    policy?.redaction?.pseudonymizePii ??
-    Boolean(rehydrateOutboundPii);
-  const pseudonymizer =
-    options.pseudonymizer ?? (pseudonymizePii ? createPiiPseudonymizer() : null);
-  const allowEmailDomains =
-    options.allowEmailDomains && options.allowEmailDomains.length > 0
-      ? options.allowEmailDomains
-      : (policy?.redaction?.allowEmailDomains ?? []);
-  const disabledRules = options.disabledRules ?? policy?.redaction?.disabledRules ?? null;
-  const customRules = options.customRules ?? policy?.redaction?.customRules ?? null;
-  const allowPatterns = options.allowPatterns ?? policy?.redaction?.allowPatterns ?? null;
-  const blockInjections =
-    options.blockInjections ?? policy?.injection?.blockInjections ?? false;
-  const blockMinRules = options.blockMinRules ?? policy?.injection?.blockMinRules ?? 2;
-  const taintUntrusted =
-    options.taintUntrusted ?? policy?.injection?.taintUntrusted ?? true;
-  const injectionThreshold =
-    options.injectionThreshold ?? policy?.injection?.threshold ?? "medium";
   const maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
 
   const {
@@ -867,37 +879,13 @@ export function runStdioProxy(command, args = [], options = {}) {
     forwardSignals = true,
   } = options;
 
-  const inspectOpts = {
-    redactPii,
-    redactOutboundPii,
-    pseudonymizePii,
-    pseudonymizer,
-    rehydrateOutboundPii,
-    disabledRules,
-    customRules,
-    allowPatterns,
-    blockInjections,
-    blockMinRules,
-    taintUntrusted,
-    injectionThreshold,
-    allowEmailDomains,
-    policy,
-  };
+  const inspectOpts = resolveInspectOptions(options);
 
   function logAudit(line) {
     safeWrite(stderr, `[mcp-guard] ${line}\n`);
   }
 
-  let auditLogger = null;
-  if (auditLog) {
-    try {
-      auditLogger = createAuditLogger(auditLog, {
-        onError: (err) => logAudit(`audit_log_error=${err?.code || err?.message}`),
-      });
-    } catch (err) {
-      logAudit(`audit_log_open_error path=${auditLog} message=${err?.message}`);
-    }
-  }
+  const auditLogger = openSafeAuditLogger(auditLog, logAudit);
 
   let child;
   try {
@@ -909,7 +897,9 @@ export function runStdioProxy(command, args = [], options = {}) {
     });
   } catch (err) {
     const code = err?.code === "ENOENT" ? 127 : err?.code === "EACCES" || err?.code === "EPERM" ? 126 : 1;
-    logAudit(`spawn_error command=${command} code=${err?.code || "UNKNOWN"} message=${err?.message}`);
+    logAudit(
+      `spawn_error command=${sanitizeLogToken(command)} code=${sanitizeLogToken(err?.code || "UNKNOWN")} message=${sanitizeLogToken(err?.message)}`
+    );
     if (auditLogger) {
       auditLogger.close().finally(() => exit(code));
     } else {
@@ -922,24 +912,8 @@ export function runStdioProxy(command, args = [], options = {}) {
   let stdoutEnded = false;
   let childClosed = false;
   let exitCode = 0;
-  const pendingCalls = new Map();
-
-  function recordAudit(dir, res, method, tool, latencyMs) {
-    if (!auditLogger && !onAuditEntry) return;
-    if (res.action === "ignore") return;
-    const entry = buildAuditEntry({
-      dir,
-      method,
-      tool,
-      action: mapAuditAction(res),
-      findings: res.findings,
-      injectionAlerts: res.injectionAlerts,
-      extraRules: res.policyRules,
-      latencyMs,
-    });
-    if (auditLogger) auditLogger.write(entry);
-    if (onAuditEntry) onAuditEntry(entry);
-  }
+  const pendingCalls = createPendingCallTracker(MAX_PENDING_CALLS);
+  const recordAudit = createAuditRecorder(auditLogger, onAuditEntry);
 
   function onSignal(signal) {
     if (!child.killed && child.exitCode === null && child.signalCode === null) {
@@ -1005,12 +979,14 @@ export function runStdioProxy(command, args = [], options = {}) {
       const res = inspectFrame(raw, "agent->mcp", inspectOpts);
       const latencyMs = performance.now() - t0;
 
-      if (res.action !== "policy_denied" && res.id !== null && res.method !== null) {
-        if (pendingCalls.size >= MAX_PENDING_CALLS) {
-          const oldestKey = pendingCalls.keys().next().value;
-          pendingCalls.delete(oldestKey);
+      if (res.isBatch && Array.isArray(res.batchItems)) {
+        for (const item of res.batchItems) {
+          if (item.action !== "policy_denied") {
+            pendingCalls.remember(item.id, item.method, item.tool);
+          }
         }
-        pendingCalls.set(String(res.id), { method: res.method, tool: res.tool });
+      } else if (res.action !== "policy_denied") {
+        pendingCalls.remember(res.id, res.method, res.tool);
       }
 
       recordAudit("agent->mcp", res, res.method, res.tool, latencyMs);
@@ -1018,8 +994,8 @@ export function runStdioProxy(command, args = [], options = {}) {
       if (res.findings.length > 0 || res.policyRules.length > 0 || res.unparseable) {
         const parts = [
           "dir=agent->mcp",
-          res.method ? `method=${res.method}` : null,
-          res.tool ? `tool=${res.tool}` : null,
+          res.method ? `method=${sanitizeLogToken(res.method)}` : null,
+          res.tool ? `tool=${sanitizeLogToken(res.tool)}` : null,
           res.action !== "forward" ? `action=${res.action}` : null,
           res.policyRules.length > 0 ? `policy=${res.policyRules.join(",")}` : null,
           res.unparseable ? "unparseable_frame=true" : null,
@@ -1060,25 +1036,20 @@ export function runStdioProxy(command, args = [], options = {}) {
       const res = inspectFrame(raw, "mcp->agent", inspectOpts);
       const latencyMs = performance.now() - t0;
 
-      let correlatedMethod = res.method;
-      let correlatedTool = res.tool;
-      if (res.id !== null && correlatedMethod === null) {
-        const key = String(res.id);
-        const pending = pendingCalls.get(key);
-        if (pending) {
-          correlatedMethod = pending.method;
-          correlatedTool = pending.tool;
-          pendingCalls.delete(key);
-        }
-      }
+      const correlated =
+        res.id !== null && res.method === null
+          ? pendingCalls.correlate(res.id, null, null)
+          : { method: res.method, tool: res.tool };
+      const correlatedMethod = correlated.method;
+      const correlatedTool = correlated.tool;
 
       recordAudit("mcp->agent", res, correlatedMethod, correlatedTool, latencyMs);
 
       if (res.findings.length > 0 || res.injectionAlerts.length > 0 || res.unparseable) {
         const parts = [
           "dir=mcp->agent",
-          correlatedMethod ? `method=${correlatedMethod}` : null,
-          correlatedTool ? `tool=${correlatedTool}` : null,
+          correlatedMethod ? `method=${sanitizeLogToken(correlatedMethod)}` : null,
+          correlatedTool ? `tool=${sanitizeLogToken(correlatedTool)}` : null,
           res.action !== "forward" ? `action=${res.action}` : null,
           res.unparseable ? "unparseable_frame=true" : null,
           `scrubbed=${res.findings.length}`,

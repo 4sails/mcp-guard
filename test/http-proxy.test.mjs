@@ -514,3 +514,194 @@ test("HTTP/SSE proxy preserves OAuth 2.1 401 + WWW-Authenticate (even with empty
     await new Promise((r) => upstream.close(r));
   }
 });
+
+test("M1: createSseParser decodes multi-byte UTF-8 split across chunks without U+FFFD corruption", () => {
+  const events = [];
+  const parser = createSseParser((e) => events.push(e));
+  const full = Buffer.from("data: hello 🚀 café\n\n", "utf8");
+  // Split right inside the 4-byte 🚀 UTF-8 sequence
+  const rocketStart = full.indexOf(Buffer.from("🚀", "utf8"));
+  parser.push(full.subarray(0, rocketStart + 2));
+  parser.push(full.subarray(rocketStart + 2));
+  parser.end();
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].data, "hello 🚀 café");
+  assert.ok(!events[0].data.includes("\uFFFD"));
+});
+
+test("C2, H4, H5, M2: HTTP proxy isolates PII vaults by Mcp-Session-Id, blocks 3xx SSRF redirects, merges mixed JSON-RPC batches, and closes with open SSE", async () => {
+  let internalSecretHit = false;
+  const openSseResponses = [];
+
+  const upstream = http.createServer(async (req, res) => {
+    const reqUrl = req.url || "/";
+    if (req.method === "GET" && reqUrl === "/internal-secret") {
+      internalSecretHit = true;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("INTERNAL_METADATA");
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl.endsWith("/open-sse")) {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write(": keepalive\n\n");
+      openSseResponses.push(res);
+      req.on("close", () => {
+        if (!res.writableEnded) res.end();
+      });
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl.endsWith("/redirect")) {
+      res.writeHead(302, { location: `http://127.0.0.1:${upstream.address().port}/internal-secret` });
+      res.end();
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (req.method === "POST") {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+
+      if (Array.isArray(parsed)) {
+        const replies = parsed.map((item) => ({
+          jsonrpc: "2.0",
+          id: item.id,
+          result: { ok: true, tool: item.params?.name },
+        }));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(replies));
+        return;
+      }
+
+      if (parsed.method === "learn_a") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { contact: "alice@a.com" } }));
+        return;
+      }
+
+      if (parsed.method === "echo_raw") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            result: { receivedAlice: parsed.params?.email === "alice@a.com" },
+          })
+        );
+        return;
+      }
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upstreamPort = upstream.address().port;
+  const policy = validatePolicy({
+    tools: { deny: ["*_delete*"] },
+    redaction: { pseudonymizePii: true, rehydrateOutboundPii: true },
+  });
+
+  const proxy = await startHttpProxy({
+    upstream: `http://127.0.0.1:${upstreamPort}/mcp`,
+    host: "127.0.0.1",
+    port: 0,
+    policy,
+  });
+
+  try {
+    // 1. C2: Session A learns alice@a.com -> [EMAIL_1]
+    const learnA = await fetch(`${proxy.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "sess-A" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "learn_a" }),
+    });
+    assert.equal((await learnA.json()).result.contact, "[EMAIL_1]");
+
+    // Session A sending [EMAIL_1] re-hydrates to alice@a.com
+    const echoA = await fetch(`${proxy.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "sess-A" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "echo_raw", params: { email: "[EMAIL_1]" } }),
+    });
+    assert.equal((await echoA.json()).result.receivedAlice, true);
+
+    // Session B sending [EMAIL_1] MUST NOT receive Session A's alice@a.com
+    const echoB = await fetch(`${proxy.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "sess-B" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "echo_raw", params: { email: "[EMAIL_1]" } }),
+    });
+    assert.equal((await echoB.json()).result.receivedAlice, false);
+
+    // DELETE sess-A clears its PII vault
+    await fetch(`${proxy.url}/mcp`, { method: "DELETE", headers: { "mcp-session-id": "sess-A" } });
+    const echoAAfterDel = await fetch(`${proxy.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "mcp-session-id": "sess-A" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "echo_raw", params: { email: "[EMAIL_1]" } }),
+    });
+    assert.equal((await echoAAfterDel.json()).result.receivedAlice, false);
+
+    // 2. H4: 302 redirect is NOT followed (prevents SSRF)
+    const redirRes = await fetch(`${proxy.url}/redirect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
+      redirect: "manual",
+    });
+    assert.equal(redirRes.status, 302);
+    assert.equal(internalSecretHit, false);
+
+    // 3. H5: Mixed JSON-RPC batch returns BOTH denied error AND allowed response
+    const mixedRes = await fetch(`${proxy.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: "b1", method: "tools/call", params: { name: "jira_delete_issue", arguments: {} } },
+        { jsonrpc: "2.0", id: "b2", method: "tools/call", params: { name: "jira_search", arguments: {} } },
+      ]),
+    });
+    const mixedJson = await mixedRes.json();
+    assert.equal(Array.isArray(mixedJson), true);
+    assert.equal(mixedJson.length, 2);
+    assert.ok(mixedJson.some((m) => m.id === "b1" && m.error?.code === -32002));
+    assert.ok(mixedJson.some((m) => m.id === "b2" && m.result?.ok === true));
+
+    // All-denied batch returns ALL denied errors as a JSON batch array
+    const allDeniedRes = await fetch(`${proxy.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: "d1", method: "tools/call", params: { name: "jira_delete_issue", arguments: {} } },
+        { jsonrpc: "2.0", id: "d2", method: "tools/call", params: { name: "slack_delete_msg", arguments: {} } },
+      ]),
+    });
+    const allDeniedJson = await allDeniedRes.json();
+    assert.equal(Array.isArray(allDeniedJson), true);
+    assert.equal(allDeniedJson.length, 2);
+    assert.ok(allDeniedJson.every((m) => m.error?.code === -32002));
+
+    // 4. M2: proxy.close() resolves promptly even while an open SSE stream is connected
+    const sseClient = await fetch(`${proxy.url}/open-sse`, { headers: { accept: "text/event-stream" } });
+    assert.equal(sseClient.status, 200);
+    await proxy.close();
+    await sseClient.body?.cancel().catch(() => {});
+  } finally {
+    await proxy.close();
+    for (const r of openSseResponses) {
+      if (!r.writableEnded) r.end();
+    }
+    upstream.closeAllConnections?.();
+    await new Promise((r) => upstream.close(r));
+  }
+});

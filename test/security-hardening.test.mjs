@@ -8,6 +8,7 @@ import {
   detectPromptInjection,
   taintUntrustedPayload,
   createPiiPseudonymizer,
+  createFrameParser,
   summarizeAuditLog,
 } from "../src/index.mjs";
 
@@ -125,4 +126,30 @@ test("M7: summarizeAuditLog handles prototype property names like toString and c
   assert.equal(summary.byDirection.toString, 1);
   assert.equal(summary.byAction.constructor, 1);
   assert.equal(summary.byAction.toString, 1);
+});
+
+test("M3: createFrameParser enforces single-chunk MAX_HEADER_BYTES, Content-Type-first headers, and TRUNCATED_FRAME on EOF", () => {
+  const frames = [];
+  const errors = [];
+  const parser = createFrameParser((f) => frames.push(f), { onError: (e) => errors.push(e) });
+
+  // 1. Content-Type preceding Content-Length
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: true } });
+  parser.push(`Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].framing, "content-length");
+  assert.equal(JSON.parse(frames[0].raw).id, 1);
+
+  // 2. Oversized header (>8KB) arriving in a single chunk triggers HEADER_TOO_LARGE
+  parser.push(`Content-Length: 2\r\nX-Junk: ${"a".repeat(9000)}\r\n\r\n{}\n`);
+  assert.ok(errors.some((e) => e.code === "HEADER_TOO_LARGE"));
+
+  // 3. Truncated Content-Length body at EOF emits TRUNCATED_FRAME instead of forwarding raw NDJSON
+  const truncFrames = [];
+  const truncErrors = [];
+  const p2 = createFrameParser((f) => truncFrames.push(f), { onError: (e) => truncErrors.push(e) });
+  p2.push("Content-Length: 50\r\n\r\n{\"partial\":true");
+  p2.end();
+  assert.equal(truncFrames.length, 0);
+  assert.ok(truncErrors.some((e) => e.code === "TRUNCATED_FRAME"));
 });
