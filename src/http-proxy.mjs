@@ -5,9 +5,16 @@
  */
 import http from "node:http";
 import { performance } from "node:perf_hooks";
+import { StringDecoder } from "node:string_decoder";
 import { inspectFrame, DEFAULT_MAX_FRAME_BYTES } from "./proxy.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
-import { buildAuditEntry, createAuditLogger } from "./audit.mjs";
+import {
+  resolveInspectOptions,
+  createSessionStore,
+  openSafeAuditLogger,
+  createAuditRecorder,
+  sanitizeLogToken,
+} from "./proxy-core.mjs";
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -30,6 +37,7 @@ const MAX_PENDING_CALLS = 1000;
  */
 export function createSseParser(onEvent, options = {}) {
   const { maxFrameBytes = DEFAULT_MAX_FRAME_BYTES, onError = null } = options;
+  const decoder = new StringDecoder("utf8");
   let lineBuf = "";
   let current = { event: null, id: null, retry: null, dataLines: [] };
   let currentBytes = 0;
@@ -97,7 +105,7 @@ export function createSseParser(onEvent, options = {}) {
 
   return {
     push(chunk) {
-      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
       if (text.length === 0) return;
       lineBuf += text;
       if (lineBuf.length > maxFrameBytes) {
@@ -120,6 +128,14 @@ export function createSseParser(onEvent, options = {}) {
       }
     },
     end() {
+      const tail = decoder.end();
+      if (tail) lineBuf += tail;
+      let nlIdx;
+      while ((nlIdx = lineBuf.indexOf("\n")) !== -1) {
+        const line = lineBuf.slice(0, nlIdx).replace(/\r$/, "");
+        lineBuf = lineBuf.slice(nlIdx + 1);
+        processLine(line);
+      }
       if (lineBuf.length > 0) {
         const line = lineBuf.replace(/\r$/, "");
         lineBuf = "";
@@ -256,20 +272,6 @@ async function readBoundedFetchText(fetchRes, maxBytes) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function mapAuditAction(res) {
-  if (
-    res.action === "replace" ||
-    res.action === "drop_and_reply" ||
-    res.action === "policy_denied"
-  ) {
-    return "blocked";
-  }
-  if (res.action === "drop") return "dropped";
-  if (res.action === "tainted") return "tainted";
-  if (res.findings.length > 0) return "redacted";
-  return "allow";
-}
-
 /**
  * Starts a local Streamable HTTP / SSE MCP proxy server forwarding traffic to `options.upstream`.
  * Returns `{ server, host, port, url, close() }`.
@@ -279,7 +281,6 @@ export async function startHttpProxy(options = {}) {
     throw new Error("startHttpProxy requires an `upstream` URL (e.g. https://mcp.example.com/mcp).");
   }
   const upstreamBase = validateUpstreamUrl(options.upstream);
-  const policy = options.policy ?? null;
 
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8787;
@@ -289,34 +290,8 @@ export async function startHttpProxy(options = {}) {
   const onAuditEntry = options.onAuditEntry ?? null;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
-  const rehydrateOutboundPii =
-    options.rehydrateOutboundPii ?? policy?.redaction?.rehydrateOutboundPii ?? false;
-  const pseudonymizePii =
-    options.pseudonymizePii ??
-    policy?.redaction?.pseudonymizePii ??
-    Boolean(rehydrateOutboundPii);
-  const pseudonymizer =
-    options.pseudonymizer ?? (pseudonymizePii ? createPiiPseudonymizer() : null);
-
-  const inspectOpts = {
-    redactPii: options.redactPii ?? policy?.redaction?.redactPii ?? true,
-    redactOutboundPii: options.redactOutboundPii ?? policy?.redaction?.redactOutboundPii ?? false,
-    pseudonymizePii,
-    pseudonymizer,
-    rehydrateOutboundPii,
-    allowEmailDomains:
-      options.allowEmailDomains && options.allowEmailDomains.length > 0
-        ? options.allowEmailDomains
-        : (policy?.redaction?.allowEmailDomains ?? []),
-    disabledRules: options.disabledRules ?? policy?.redaction?.disabledRules ?? null,
-    customRules: options.customRules ?? policy?.redaction?.customRules ?? null,
-    allowPatterns: options.allowPatterns ?? policy?.redaction?.allowPatterns ?? null,
-    blockInjections: options.blockInjections ?? policy?.injection?.blockInjections ?? false,
-    blockMinRules: options.blockMinRules ?? policy?.injection?.blockMinRules ?? 2,
-    taintUntrusted: options.taintUntrusted ?? policy?.injection?.taintUntrusted ?? true,
-    injectionThreshold: options.injectionThreshold ?? policy?.injection?.threshold ?? "medium",
-    policy,
-  };
+  const baseInspectOpts = resolveInspectOptions(options, { pseudonymizer: null });
+  const explicitPseudonymizer = options.pseudonymizer ?? null;
 
   function logStderr(msg) {
     if (stderr && !stderr.destroyed && stderr.writable) {
@@ -324,72 +299,88 @@ export async function startHttpProxy(options = {}) {
     }
   }
 
-  let auditLogger = null;
-  if (auditLog) {
-    auditLogger = createAuditLogger(auditLog, {
-      onError: (err) => logStderr(`audit_log_error=${err?.code || err?.message}`),
-    });
+  const auditLogger = openSafeAuditLogger(auditLog, logStderr);
+  const recordAudit = createAuditRecorder(auditLogger, onAuditEntry);
+  const sessionStore = createSessionStore({
+    maxSessions: options.maxSessions,
+    ttlMs: options.sessionTtlMs,
+    enablePseudonymizer: baseInspectOpts.pseudonymizePii && !explicitPseudonymizer,
+    maxPendingPerSession: MAX_PENDING_CALLS,
+  });
+  const activeControllers = new Set();
+
+  function getHeaderSessionId(req) {
+    const raw = req.headers["mcp-session-id"];
+    if (Array.isArray(raw)) return String(raw[0] || "").trim();
+    return typeof raw === "string" ? raw.trim() : "";
   }
 
-  const pendingCalls = new Map();
-
-  function rememberPending(id, method, tool) {
-    if (id === null || method === null) return;
-    if (pendingCalls.size >= MAX_PENDING_CALLS) {
-      const oldest = pendingCalls.keys().next().value;
-      pendingCalls.delete(oldest);
+  function resolveSessionContext(sessionId) {
+    if (sessionId) {
+      const session = sessionStore.getOrCreate(sessionId);
+      const pseudonymizer = explicitPseudonymizer ?? session.pseudonymizer;
+      return {
+        session,
+        pendingCalls: session.pendingCalls,
+        inspectOpts: {
+          ...baseInspectOpts,
+          pseudonymizer,
+        },
+      };
     }
-    pendingCalls.set(String(id), { method, tool });
-  }
 
-  function correlatePending(id, fallbackMethod, fallbackTool) {
-    if (id !== null) {
-      const key = String(id);
-      const hit = pendingCalls.get(key);
-      if (hit) {
-        pendingCalls.delete(key);
-        return hit;
-      }
-    }
-    return { method: fallbackMethod, tool: fallbackTool };
-  }
-
-  function recordAudit(dir, res, method, tool, latencyMs) {
-    if (!auditLogger && !onAuditEntry) return;
-    if (res.action === "ignore") return;
-    const entry = buildAuditEntry({
-      dir,
-      method,
-      tool,
-      action: mapAuditAction(res),
-      findings: res.findings,
-      injectionAlerts: res.injectionAlerts,
-      extraRules: res.policyRules,
-      latencyMs,
-    });
-    if (auditLogger) auditLogger.write(entry);
-    if (onAuditEntry) onAuditEntry(entry);
+    // Sessionless request: ephemeral per-request vault, NEVER re-hydrate across anonymous clients
+    const ephemeralPseudo =
+      explicitPseudonymizer ?? (baseInspectOpts.pseudonymizePii ? createPiiPseudonymizer() : null);
+    return {
+      session: null,
+      pendingCalls: null,
+      inspectOpts: {
+        ...baseInspectOpts,
+        pseudonymizer: ephemeralPseudo,
+        rehydrateOutboundPii: explicitPseudonymizer ? baseInspectOpts.rehydrateOutboundPii : false,
+      },
+    };
   }
 
   async function sendUpstreamReply(targetUrl, headers, bodyStr) {
     try {
-      await fetchImpl(targetUrl, {
+      const upstreamReply = await fetchImpl(targetUrl, {
         method: "POST",
         headers: { ...headers, "content-type": "application/json" },
         body: bodyStr,
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
       });
+      await upstreamReply.body?.cancel();
     } catch (err) {
-      logStderr(`upstream_reply_error=${err?.message || err}`);
+      logStderr(`upstream_reply_error=${sanitizeLogToken(err?.message || err)}`);
     }
   }
 
-  async function pipeSseResponse(upstreamRes, clientRes, targetUrl, reqHeaders, fallbackCall) {
+  async function pipeSseResponse(
+    upstreamRes,
+    clientRes,
+    targetUrl,
+    reqHeaders,
+    fallbackCall,
+    sessionInspectOpts,
+    pendingTracker,
+    leadingReplies = []
+  ) {
     copySafeResponseHeaders(upstreamRes.headers, clientRes, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache",
       connection: "keep-alive",
     });
     clientRes.writeHead(upstreamRes.status);
+    if (typeof clientRes.flushHeaders === "function") {
+      clientRes.flushHeaders();
+    }
+
+    for (const reply of leadingReplies) {
+      clientRes.write(encodeSseEvent({ event: "message", data: reply }));
+    }
 
     if (!upstreamRes.body) {
       clientRes.end();
@@ -416,13 +407,16 @@ export async function startHttpProxy(options = {}) {
         }
 
         const t0 = performance.now();
-        const inspected = inspectFrame(evt.data, "mcp->agent", inspectOpts);
+        const inspected = inspectFrame(evt.data, "mcp->agent", sessionInspectOpts);
         const latencyMs = performance.now() - t0;
 
         const correlated =
-          inspected.method === null
-            ? correlatePending(inspected.id, fallbackCall?.method ?? null, fallbackCall?.tool ?? null)
-            : { method: inspected.method, tool: inspected.tool };
+          inspected.method === null && pendingTracker
+            ? pendingTracker.correlate(inspected.id, fallbackCall?.method ?? null, fallbackCall?.tool ?? null)
+            : {
+                method: inspected.method ?? fallbackCall?.method ?? null,
+                tool: inspected.tool ?? fallbackCall?.tool ?? null,
+              };
 
         recordAudit("mcp->agent", inspected, correlated.method, correlated.tool, latencyMs);
 
@@ -457,7 +451,7 @@ export async function startHttpProxy(options = {}) {
       parser.end();
     } catch (err) {
       if (err?.name !== "AbortError") {
-        logStderr(`sse_stream_error=${err?.message || err}`);
+        logStderr(`sse_stream_error=${sanitizeLogToken(err?.message || err)}`);
       }
     } finally {
       reader.releaseLock();
@@ -483,8 +477,13 @@ export async function startHttpProxy(options = {}) {
 
     const targetUrl = resolveTargetUrl(upstreamBase, reqUrl);
     const forwardHeaders = filterRequestHeaders(req.headers);
+    const reqSessionId = getHeaderSessionId(req);
+    const sessionCtx = resolveSessionContext(reqSessionId);
+
     const ac = new AbortController();
+    activeControllers.add(ac);
     res.on("close", () => {
+      activeControllers.delete(ac);
       if (!res.writableEnded) ac.abort();
     });
 
@@ -510,21 +509,23 @@ export async function startHttpProxy(options = {}) {
         }
 
         const t0 = performance.now();
-        const inbound = inspectFrame(rawBody, "agent->mcp", inspectOpts);
+        const inbound = inspectFrame(rawBody, "agent->mcp", sessionCtx.inspectOpts);
         const latencyMs = performance.now() - t0;
 
         recordAudit("agent->mcp", inbound, inbound.method, inbound.tool, latencyMs);
 
         if (inbound.findings.length > 0 || inbound.policyRules.length > 0 || inbound.unparseable) {
           logStderr(
-            `dir=agent->mcp method=${inbound.method || "-"} tool=${inbound.tool || "-"} action=${inbound.action} scrubbed=${inbound.findings.length}`
+            `dir=agent->mcp method=${sanitizeLogToken(inbound.method)} tool=${sanitizeLogToken(inbound.tool)} action=${inbound.action} scrubbed=${inbound.findings.length}`
           );
         }
 
-        // Pre-execution policy block: reply directly to client without touching upstream
-        if (inbound.action === "policy_denied") {
+        // Pre-execution policy block (single request or all-denied batch): reply directly without touching upstream
+        if (inbound.action === "policy_denied" || (inbound.output === null && inbound.repliesToClient.length > 0)) {
           if (inbound.repliesToClient.length > 0) {
-            const payload = inbound.repliesToClient[0];
+            const payload = inbound.isBatch
+              ? `[${inbound.repliesToClient.join(",")}]`
+              : inbound.repliesToClient[0];
             res.writeHead(200, { "content-type": "application/json" });
             res.end(payload);
           } else {
@@ -534,8 +535,16 @@ export async function startHttpProxy(options = {}) {
           return;
         }
 
-        if (inbound.id !== null && inbound.method !== null) {
-          rememberPending(inbound.id, inbound.method, inbound.tool);
+        if (sessionCtx.pendingCalls) {
+          if (inbound.isBatch && Array.isArray(inbound.batchItems)) {
+            for (const item of inbound.batchItems) {
+              if (item.action !== "policy_denied") {
+                sessionCtx.pendingCalls.remember(item.id, item.method, item.tool);
+              }
+            }
+          } else {
+            sessionCtx.pendingCalls.remember(inbound.id, inbound.method, inbound.tool);
+          }
         }
 
         const bodyToSend = inbound.output ?? "";
@@ -543,19 +552,44 @@ export async function startHttpProxy(options = {}) {
           method: "POST",
           headers: forwardHeaders,
           body: bodyToSend,
+          redirect: "manual",
           signal: ac.signal,
         });
+
+        // If upstream assigned a new Mcp-Session-Id (e.g. on initialize), bind response inspection to that session
+        const respSessionId = (upstreamRes.headers.get("mcp-session-id") || "").trim();
+        const outCtx =
+          respSessionId && respSessionId !== reqSessionId
+            ? resolveSessionContext(respSessionId)
+            : sessionCtx;
 
         const contentType = (upstreamRes.headers.get("content-type") || "").toLowerCase();
         const fallbackCall = { method: inbound.method, tool: inbound.tool };
 
         if (contentType.includes("text/event-stream")) {
-          await pipeSseResponse(upstreamRes, res, targetUrl, forwardHeaders, fallbackCall);
+          await pipeSseResponse(
+            upstreamRes,
+            res,
+            targetUrl,
+            forwardHeaders,
+            fallbackCall,
+            outCtx.inspectOpts,
+            outCtx.pendingCalls,
+            inbound.repliesToClient
+          );
           return;
         }
 
         if (upstreamRes.status === 202 || upstreamRes.status === 204) {
           copySafeResponseHeaders(upstreamRes.headers, res);
+          if (inbound.repliesToClient.length > 0) {
+            const payload = inbound.isBatch
+              ? `[${inbound.repliesToClient.join(",")}]`
+              : inbound.repliesToClient[0];
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(payload);
+            return;
+          }
           res.writeHead(upstreamRes.status);
           res.end();
           return;
@@ -563,19 +597,22 @@ export async function startHttpProxy(options = {}) {
 
         const upstreamBody = await readBoundedFetchText(upstreamRes, maxFrameBytes);
         const t1 = performance.now();
-        const outbound = inspectFrame(upstreamBody, "mcp->agent", inspectOpts);
+        const outbound = inspectFrame(upstreamBody, "mcp->agent", outCtx.inspectOpts);
         const outLatencyMs = performance.now() - t1;
 
         const correlated =
-          outbound.method === null
-            ? correlatePending(outbound.id, fallbackCall.method, fallbackCall.tool)
-            : { method: outbound.method, tool: outbound.tool };
+          outbound.method === null && outCtx.pendingCalls
+            ? outCtx.pendingCalls.correlate(outbound.id, fallbackCall.method, fallbackCall.tool)
+            : {
+                method: outbound.method ?? fallbackCall.method,
+                tool: outbound.tool ?? fallbackCall.tool,
+              };
 
         recordAudit("mcp->agent", outbound, correlated.method, correlated.tool, outLatencyMs);
 
         if (outbound.findings.length > 0 || outbound.injectionAlerts.length > 0) {
           logStderr(
-            `dir=mcp->agent method=${correlated.method || "-"} tool=${correlated.tool || "-"} action=${outbound.action} scrubbed=${outbound.findings.length} injection_alerts=${outbound.injectionAlerts.length}`
+            `dir=mcp->agent method=${sanitizeLogToken(correlated.method)} tool=${sanitizeLogToken(correlated.tool)} action=${outbound.action} scrubbed=${outbound.findings.length} injection_alerts=${outbound.injectionAlerts.length}`
           );
         }
 
@@ -584,6 +621,28 @@ export async function startHttpProxy(options = {}) {
         }
 
         copySafeResponseHeaders(upstreamRes.headers, res);
+
+        // Merge any policy-denied replies from a mixed JSON-RPC batch with upstream JSON responses
+        if (inbound.repliesToClient.length > 0) {
+          const deniedObjs = inbound.repliesToClient.map((s) => JSON.parse(s));
+          let merged = deniedObjs;
+          if (outbound.output !== null) {
+            try {
+              const upParsed = JSON.parse(outbound.output);
+              merged = Array.isArray(upParsed)
+                ? [...deniedObjs, ...upParsed]
+                : [...deniedObjs, upParsed];
+            } catch {
+              merged = deniedObjs;
+            }
+          }
+          res.writeHead(upstreamRes.status >= 200 && upstreamRes.status < 300 ? 200 : upstreamRes.status, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify(merged));
+          return;
+        }
+
         if (outbound.output === null) {
           // Preserve error/auth status codes (e.g. 401 Unauthorized + WWW-Authenticate with empty body);
           // only convert intentionally dropped 2xx responses/notifications to 204 No Content.
@@ -605,15 +664,26 @@ export async function startHttpProxy(options = {}) {
         const upstreamRes = await fetchImpl(targetUrl, {
           method: "GET",
           headers: forwardHeaders,
+          redirect: "manual",
           signal: ac.signal,
         });
         const contentType = (upstreamRes.headers.get("content-type") || "").toLowerCase();
         if (contentType.includes("text/event-stream")) {
-          await pipeSseResponse(upstreamRes, res, targetUrl, forwardHeaders, null);
+          await pipeSseResponse(
+            upstreamRes,
+            res,
+            targetUrl,
+            forwardHeaders,
+            null,
+            sessionCtx.inspectOpts,
+            sessionCtx.pendingCalls
+          );
           return;
         }
         const upstreamBody = await readBoundedFetchText(upstreamRes, maxFrameBytes);
-        const outbound = inspectFrame(upstreamBody, "mcp->agent", inspectOpts);
+        const t1 = performance.now();
+        const outbound = inspectFrame(upstreamBody, "mcp->agent", sessionCtx.inspectOpts);
+        recordAudit("mcp->agent", outbound, outbound.method, outbound.tool, performance.now() - t1);
         copySafeResponseHeaders(upstreamRes.headers, res);
         res.writeHead(upstreamRes.status);
         res.end(outbound.output ?? "");
@@ -624,10 +694,22 @@ export async function startHttpProxy(options = {}) {
         const upstreamRes = await fetchImpl(targetUrl, {
           method: req.method,
           headers: forwardHeaders,
+          redirect: "manual",
           signal: ac.signal,
         });
+        if (req.method === "DELETE" && reqSessionId) {
+          sessionStore.delete(reqSessionId);
+        }
         const text = await readBoundedFetchText(upstreamRes, maxFrameBytes);
         copySafeResponseHeaders(upstreamRes.headers, res);
+        if (req.method === "DELETE" && text.trim().length > 0) {
+          const t1 = performance.now();
+          const outbound = inspectFrame(text, "mcp->agent", sessionCtx.inspectOpts);
+          recordAudit("mcp->agent", outbound, outbound.method, outbound.tool, performance.now() - t1);
+          res.writeHead(upstreamRes.status);
+          res.end(outbound.output ?? "");
+          return;
+        }
         res.writeHead(upstreamRes.status);
         res.end(text);
         return;
@@ -651,7 +733,7 @@ export async function startHttpProxy(options = {}) {
         }
         return;
       }
-      logStderr(`upstream_error=${err?.message || err}`);
+      logStderr(`upstream_error=${sanitizeLogToken(err?.message || err)}`);
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json" });
         res.end(
@@ -664,6 +746,8 @@ export async function startHttpProxy(options = {}) {
       } else if (!res.writableEnded) {
         res.end();
       }
+    } finally {
+      activeControllers.delete(ac);
     }
   });
 
@@ -680,16 +764,31 @@ export async function startHttpProxy(options = {}) {
   const url = `http://${host}:${actualPort}`;
   logStderr(`listening=${url} upstream=${upstreamBase.origin}${upstreamBase.pathname}`);
 
+  let closePromise = null;
+
   return {
     server,
     host,
     port: actualPort,
     url,
-    async close() {
-      await new Promise((resolve) => server.close(() => resolve()));
-      if (auditLogger) {
-        await auditLogger.close();
-      }
+    close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        for (const controller of activeControllers) {
+          controller.abort();
+        }
+        activeControllers.clear();
+        sessionStore.clear();
+        const serverClosed = new Promise((resolve) => server.close(() => resolve()));
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
+        await serverClosed;
+        if (auditLogger) {
+          await auditLogger.close();
+        }
+      })();
+      return closePromise;
     },
   };
 }

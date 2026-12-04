@@ -169,7 +169,7 @@ export interface FrameParser {
 }
 
 export interface FrameParserError {
-  code: "FRAME_TOO_LARGE" | "HEADER_TOO_LARGE";
+  code: "FRAME_TOO_LARGE" | "HEADER_TOO_LARGE" | "TRUNCATED_FRAME";
   bytes: number;
   maxBytes: number;
 }
@@ -276,6 +276,13 @@ export interface InspectFrameResult {
   policyRules: string[];
   taintedPaths: string[];
   unparseable: boolean;
+  isBatch?: boolean;
+  batchItems?: Array<{
+    id: string | number | null;
+    method: string | null;
+    tool: string | null;
+    action: string;
+  }>;
   id: string | number | null;
   method: string | null;
   tool: string | null;
