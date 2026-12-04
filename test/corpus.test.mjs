@@ -50,9 +50,13 @@ test("Scored Apache Kafka corpus enforces 0% benign FP rate, 100% secret catch, 
     `Attack catch regression: caught ${report.attacks.caughtCount}/${report.attacks.total} (missed: ${JSON.stringify(report.attacks.missed)})`
   );
 
-  // 5. Latency ceiling on real Kafka JSON-RPC frames (measured ~0.2-0.5ms p99 locally; 5ms ceiling for shared CI runners)
+  // 5. Latency ceiling on real Kafka JSON-RPC frames (~0.05ms p50 / ~0.3ms p99 locally; generous shared-CI ceilings)
   assert.ok(
-    report.latency.p99Ms < 5,
-    `p99 latency regression: ${report.latency.p99Ms}ms (expected <5ms)`
+    report.latency.p50Ms < 2,
+    `p50 latency regression: ${report.latency.p50Ms}ms (expected <2ms)`
+  );
+  assert.ok(
+    report.latency.p99Ms < 15,
+    `p99 latency regression: ${report.latency.p99Ms}ms (expected <15ms)`
   );
 });

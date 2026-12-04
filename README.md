@@ -228,7 +228,7 @@ As of `v1.0.0`, all 43 exports declared in [`src/index.d.ts`](./src/index.d.ts) 
 ### Local Development & Verification
 
 ```bash
-git clone https://github.com/cbip191/mcp-guard.git
+git clone https://github.com/4sails/mcp-guard.git
 cd mcp-guard
 npm run check && npm test && npm run benchmark
 ```
@@ -248,7 +248,7 @@ npm run check && npm test && npm run benchmark
 ## Contributing & Security
 
 - Please read [CONTRIBUTING.md](./CONTRIBUTING.md) before opening a pull request.
-- Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/cbip191/mcp-guard/security/advisories/new) — see [SECURITY.md](./SECURITY.md).
+- Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/4sails/mcp-guard/security/advisories/new) — see [SECURITY.md](./SECURITY.md).
 - Release history is tracked in [CHANGELOG.md](./CHANGELOG.md).
 
 ---

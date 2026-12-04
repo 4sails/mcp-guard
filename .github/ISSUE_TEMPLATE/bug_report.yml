@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        If you are reporting a **security vulnerability** (fail-open proxy bug, redaction bypass, quarantine escape, or ReDoS), please use [GitHub Private Security Advisories](https://github.com/cbip191/mcp-guard/security/advisories/new) instead of a public issue.
+        If you are reporting a **security vulnerability** (fail-open proxy bug, redaction bypass, quarantine escape, or ReDoS), please use [GitHub Private Security Advisories](https://github.com/4sails/mcp-guard/security/advisories/new) instead of a public issue.
   - type: textarea
     id: description
     attributes:

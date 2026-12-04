@@ -46,10 +46,10 @@
   "author": "Mykola Mishchenko (https://4sails.tech)",
   "homepage": "https://4sails.tech/open-source/mcp-guard",
   "bugs": {
-    "url": "https://github.com/cbip191/mcp-guard/issues"
+    "url": "https://github.com/4sails/mcp-guard/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cbip191/mcp-guard.git"
+    "url": "git+https://github.com/4sails/mcp-guard.git"
   }
 }

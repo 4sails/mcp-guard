@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a Security Vulnerability (Private)
-    url: https://github.com/cbip191/mcp-guard/security/advisories/new
+    url: https://github.com/4sails/mcp-guard/security/advisories/new
     about: Please report fail-open bugs, secret-redaction bypasses, quarantine escapes, or ReDoS privately instead of opening a public issue.

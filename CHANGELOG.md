@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-11-28
+## [1.0.0] - 2026-12-04
 
 First stable **`v1.0.0`** release under Semantic Versioning 2.0.0, freezing all 43 TypeScript-verified exports in `src/index.d.ts`, the CLI interface, and `mcp-guard.schema.json`.
 
