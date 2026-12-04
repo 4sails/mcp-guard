@@ -117,7 +117,17 @@ export function createPiiPseudonymizer(options = {}) {
             out[k] = v;
             continue;
           }
-          out[k] = walk(v, depth + 1);
+          const val = walk(v, depth + 1);
+          if (k === "__proto__") {
+            Object.defineProperty(out, k, {
+              value: val,
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+          } else {
+            out[k] = val;
+          }
         }
         return out;
       } finally {

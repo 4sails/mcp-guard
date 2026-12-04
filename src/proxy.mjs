@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { redactPayload, redactText } from "./redact.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
@@ -728,23 +730,57 @@ function mapAuditAction(res) {
 
 const MAX_PENDING_CALLS = 1000;
 const WINDOWS_CMD_SHIMS = new Set(["npx", "npm", "pnpm", "yarn", "corepack"]);
+const UNSAFE_SPAWN_CONTROL_RE = /[\r\n\0]/;
+const UNSAFE_WIN_CMD_CHARS_RE = /["%]/;
+
+function assertNoControlChars(value, label) {
+  if (UNSAFE_SPAWN_CONTROL_RE.test(value)) {
+    throw new Error(`Unsafe spawn ${label}: control characters (\\r, \\n, \\0) are not allowed.`);
+  }
+}
+
+function resolveWindowsNodeShimJs(base) {
+  const nodeDir = dirname(process.execPath);
+  const candidates =
+    base === "npx"
+      ? [join(nodeDir, "node_modules", "npm", "bin", "npx-cli.js")]
+      : base === "npm"
+        ? [join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js")]
+        : [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (existsSync(candidates[i])) return candidates[i];
+  }
+  return null;
+}
 
 function quoteWinCmdArg(arg) {
   const str = String(arg);
+  assertNoControlChars(str, "argument");
+  if (UNSAFE_WIN_CMD_CHARS_RE.test(str)) {
+    throw new Error(
+      'Unsafe Windows batch argument: characters `"` and `%` are rejected for .cmd/.bat shims to prevent cmd.exe injection.'
+    );
+  }
   if (str.length === 0) return '""';
-  const escaped = str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1");
-  return /[\s"&|<>()^%!]/.test(str) ? `"${escaped}"` : escaped;
+  return /[\s&|<>()^!]/.test(str) ? `"${str}"` : str;
 }
 
 /**
  * Resolves a safe cross-platform `child_process.spawn` spec.
- * On Windows, Node 20.12+/22+ refuses to spawn `.cmd`/`.bat` shims (like `npx`) directly
- * without `cmd.exe`. This helper routes only known Windows batch shims through
- * `ComSpec /d /s /c` with safely quoted arguments while leaving Unix and native binaries
- * untouched (`shell: false`).
+ * - Rejects `\r`, `\n`, and `\0` in command/args on all platforms.
+ * - On Windows, resolves `npx`/`npm` to their bundled `.js` CLI under `process.execPath`
+ *   when available (`shell: false`, zero `cmd.exe`), and for arbitrary `.cmd`/`.bat` shims
+ *   routes through `ComSpec /d /s /c` while rejecting `"` and `%` to prevent cmd.exe injection.
  */
 export function resolveSpawnSpec(command, args = [], platform = process.platform) {
+  if (typeof command === "string") {
+    assertNoControlChars(command, "command");
+  }
   const safeArgs = Array.isArray(args) ? args.map(String) : [];
+  for (let i = 0; i < safeArgs.length; i++) {
+    assertNoControlChars(safeArgs[i], "argument");
+  }
+
   if (platform !== "win32" || typeof command !== "string" || command.length === 0) {
     return { command, args: safeArgs, options: {} };
   }
@@ -755,6 +791,17 @@ export function resolveSpawnSpec(command, args = [], platform = process.platform
 
   if (!isBatchShim) {
     return { command, args: safeArgs, options: {} };
+  }
+
+  if (base === "npx" || base === "npm") {
+    const jsEntry = resolveWindowsNodeShimJs(base);
+    if (jsEntry) {
+      return {
+        command: process.execPath,
+        args: [jsEntry, ...safeArgs],
+        options: { windowsHide: true },
+      };
+    }
   }
 
   const comSpec = process.env.ComSpec || "cmd.exe";

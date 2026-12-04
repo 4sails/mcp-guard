@@ -108,8 +108,14 @@ function percentile(sorted, q) {
  * blocked/dropped totals, unique secret hashes, and latency percentiles.
  */
 export function summarizeAuditLog(jsonlText) {
-  const byDirection = { "agent->mcp": 0, "mcp->agent": 0 };
-  const byAction = { allow: 0, redacted: 0, tainted: 0, blocked: 0, dropped: 0 };
+  const byDirection = Object.assign(Object.create(null), { "agent->mcp": 0, "mcp->agent": 0 });
+  const byAction = Object.assign(Object.create(null), {
+    allow: 0,
+    redacted: 0,
+    tainted: 0,
+    blocked: 0,
+    dropped: 0,
+  });
   const ruleCounts = new Map();
   const toolStats = new Map();
   const uniqueSecretHashes = new Set();
@@ -199,8 +205,8 @@ export function summarizeAuditLog(jsonlText) {
     totalEvents,
     malformedLines,
     timeRange: { firstTs, lastTs },
-    byDirection,
-    byAction,
+    byDirection: { ...byDirection },
+    byAction: { ...byAction },
     blockedOrDropped: (byAction.blocked ?? 0) + (byAction.dropped ?? 0),
     uniqueSecretHashes: uniqueSecretHashes.size,
     topRules,

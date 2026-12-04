@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Hardened Windows `resolveSpawnSpec` (`src/proxy.mjs`):** Rejected `\r`/`\n`/`\0` control characters on all platforms, resolved Windows `npx`/`npm` directly to their bundled `.js` CLI under `process.execPath` (`shell: false`), and rejected `"`/`%` on `.cmd`/`.bat` fallback shims to prevent `cmd.exe` argument injection.
+- **Closed `$schema`/`$id`/`$ref` redaction bypass (`src/redact.mjs`):** Restricted metadata key preservation to verified safe JSON Schema URI/pointer shapes so secrets smuggled under `$ref`/`$id`/`$schema` are always redacted.
+- **Hardened `compileSafeRegex` ReDoS guard (`src/redact.mjs`):** Replaced single-regex heuristic with a parenthesis-depth scanner rejecting nested repeating quantifiers (`((a+))+`, `(a+){1,50}`) and backreferences, expanded adversarial probes, and validated programmatic `RegExp` inputs.
+- **Fixed Base64-padded `BEARER_TOKEN` / `ATLASSIAN_API_TOKEN` matching & added `HTTP_BASIC_AUTH_URI` (`src/redact.mjs`).**
+- **Scanned object keys for prompt injection & hardened `__proto__` / prototype keys (`src/injection.mjs`, `src/pseudonymize.mjs`, `src/audit.mjs`).**
+
 ## [1.0.0] - 2026-12-04
 
 First stable **`v1.0.0`** release under Semantic Versioning 2.0.0, freezing all 43 TypeScript-verified exports in `src/index.d.ts`, the CLI interface, and `mcp-guard.schema.json`.

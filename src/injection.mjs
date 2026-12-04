@@ -172,7 +172,12 @@ export function detectPromptInjection(value, options = {}) {
         return;
       }
       for (const [k, v] of Object.entries(node)) {
-        walk(v, path ? `${path}.${k}` : k);
+        const keyPath = path ? `${path}.${k}` : k;
+        const keyHits = scanStringAlerts(k, minRank);
+        for (let i = 0; i < keyHits.length; i++) {
+          alerts.push({ ...keyHits[i], path: keyPath, inKey: true });
+        }
+        walk(v, keyPath);
       }
     } finally {
       ancestors.delete(node);
@@ -258,7 +263,25 @@ export function taintUntrustedPayload(value, options = {}) {
           out[k] = v;
           continue;
         }
-        out[k] = walk(v, path ? `${path}.${k}` : k, depth + 1);
+        const keyPath = path ? `${path}.${k}` : k;
+        const keyHits = scanStringAlerts(k, minRank);
+        if (keyHits.length > 0) {
+          for (let i = 0; i < keyHits.length; i++) {
+            alerts.push({ ...keyHits[i], path: keyPath, inKey: true });
+          }
+          taintedPaths.push(keyPath);
+        }
+        const val = walk(v, keyPath, depth + 1);
+        if (k === "__proto__") {
+          Object.defineProperty(out, k, {
+            value: val,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        } else {
+          out[k] = val;
+        }
       }
       return out;
     } finally {
