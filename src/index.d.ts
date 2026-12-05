@@ -658,11 +658,48 @@ export interface DoctorReport {
   recommendations: string[];
 }
 
+export interface SetupWizardOptions extends DiscoverMcpConfigsOptions {
+  input?: Readable;
+  output?: Writable;
+  wrapperCommand?: string;
+  wrapperArgs?: string[];
+}
+
+export interface SetupWizardResult {
+  allowDomains: string[];
+  createdPolicyPath: string | null;
+  wrappedFiles: Array<{
+    path: string;
+    backupPath: string | null;
+    wrapped: string[];
+  }>;
+  applied: boolean;
+}
+
+export interface UiServerOptions extends DiscoverMcpConfigsOptions {
+  host?: string;
+  port?: number;
+  policyPath?: string | null;
+  auditLog?: string | null;
+  version?: string;
+  stderr?: Writable;
+}
+
+export interface UiServerHandle {
+  server: Server;
+  host: string;
+  port: number;
+  url: string;
+  close(): Promise<void>;
+}
+
 export declare function discoverMcpConfigs(
   options?: DiscoverMcpConfigsOptions
 ): DiscoveredMcpConfig[];
 export declare function runDoctor(options?: DoctorOptions): DoctorReport;
 export declare function formatDoctorReport(report: DoctorReport): string;
+export declare function runSetupWizard(options?: SetupWizardOptions): Promise<SetupWizardResult>;
+export declare function startUiServer(options?: UiServerOptions): Promise<UiServerHandle>;
 
 export declare function guardMcpResponse<T = unknown>(
   payload: T,

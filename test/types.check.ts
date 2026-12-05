@@ -44,9 +44,13 @@ import {
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,
+  runSetupWizard,
+  startUiServer,
   guardMcpResponse,
   type AuditSummary,
   type DoctorReport,
+  type SetupWizardResult,
+  type UiServerHandle,
   type GuardMcpResult,
   type GuardPolicy,
   type HttpProxyHandle,
@@ -154,10 +158,14 @@ const diffText: string = formatJsonDiff("a\n", "b\n");
 const discovered = discoverMcpConfigs({ onlyExisting: true });
 const doctorReport: DoctorReport = runDoctor();
 const formattedDoctor: string = formatDoctorReport(doctorReport);
+const setupFn: () => Promise<SetupWizardResult> = runSetupWizard;
+const uiFn: (opts?: { port?: number }) => Promise<UiServerHandle> = startUiServer;
 
 void [
   discovered,
   formattedDoctor,
+  setupFn,
+  uiFn,
   entropy,
   luhnOk,
   ibanOk,
