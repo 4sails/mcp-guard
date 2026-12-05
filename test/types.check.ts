@@ -41,8 +41,12 @@ import {
   unwrapMcpConfig,
   formatJsonDiff,
   applyMcpConfigTransform,
+  discoverMcpConfigs,
+  runDoctor,
+  formatDoctorReport,
   guardMcpResponse,
   type AuditSummary,
+  type DoctorReport,
   type GuardMcpResult,
   type GuardPolicy,
   type HttpProxyHandle,
@@ -147,8 +151,13 @@ const wrappedCfg = wrapMcpConfig({ mcpServers: { gh: { command: "npx", args: ["-
 const unwrappedCfg = unwrapMcpConfig(wrappedCfg.config);
 const wrappedCheck: boolean = isWrappedServer({ command: "npx", args: ["-y", "@4sails/mcp-guard", "proxy", "--", "srv"] });
 const diffText: string = formatJsonDiff("a\n", "b\n");
+const discovered = discoverMcpConfigs({ onlyExisting: true });
+const doctorReport: DoctorReport = runDoctor();
+const formattedDoctor: string = formatDoctorReport(doctorReport);
 
 void [
+  discovered,
+  formattedDoctor,
   entropy,
   luhnOk,
   ibanOk,
