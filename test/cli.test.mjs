@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = resolve(__dirname, "../bin/mcp-guard.mjs");
@@ -125,4 +126,80 @@ test("CLI scan reports clean errors (exit 2, no stack trace) for missing file, i
   const badThreshold = await runCli(["scan", "-", "--injection-threshold=extreme"], "{}");
   assert.equal(badThreshold.code, 2);
   assert.match(badThreshold.stderr, /invalid --injection-threshold/);
+});
+
+test("H3: CLI rejects unknown flags, conflicting flags, missing flag values, and malformed integers; supports repeatable flags and scan --policy", async () => {
+  // 1. Unknown flag -> exit 2
+  const unknown = await runCli(["scan", "-", "--block-injection"], "{}");
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.stderr, /unknown flag "--block-injection"/i);
+
+  // 2. Conflicting flags -> exit 2
+  const conflictPii = await runCli(["scan", "-", "--no-pii", "--pseudonymize-pii"], "{}");
+  assert.equal(conflictPii.code, 2);
+  assert.match(conflictPii.stderr, /conflicting flags/i);
+
+  const conflictWrap = await runCli(["wrap", "mcp.json", "--apply", "--dry-run"]);
+  assert.equal(conflictWrap.code, 2);
+  assert.match(conflictWrap.stderr, /conflicting flags/i);
+
+  // 3. Missing value when followed by another flag -> exit 2
+  const missingVal = await runCli(["scan", "-", "--policy", "--jsonl"], "{}");
+  assert.equal(missingVal.code, 2);
+  assert.match(missingVal.stderr, /missing value for --policy/i);
+
+  // 4. Malformed integer flags -> exit 2
+  const badPort = await runCli(["http-proxy", "--upstream", "https://mcp.example.com", "--port", "8787abc"]);
+  assert.equal(badPort.code, 2);
+  assert.match(badPort.stderr, /invalid --port/i);
+
+  const badMinRules = await runCli(["proxy", "--block-min-rules", "2foo", "--", "node", "-v"]);
+  assert.equal(badMinRules.code, 2);
+  assert.match(badMinRules.stderr, /invalid --block-min-rules/i);
+
+  // 5. Repeatable --allow-domain collects all occurrences
+  const repeatPayload = JSON.stringify({
+    a: "alice@alpha.dev",
+    b: "bob@beta.dev",
+  });
+  const repeatRes = await runCli(
+    ["scan", "-", "--allow-domain", "alpha.dev", "--allow-domain", "beta.dev"],
+    repeatPayload
+  );
+  assert.equal(repeatRes.code, 0);
+  assert.equal(JSON.parse(repeatRes.stdout).safe, true);
+
+  // 6. scan --policy applies customRules and allowPatterns from policy file
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-scan-policy-"));
+  const policyPath = join(dir, "mcp-guard.json");
+  try {
+    writeFileSync(
+      policyPath,
+      JSON.stringify({
+        redaction: {
+          customRules: [
+            { id: "ACME_TICKET", pattern: "ACME-[0-9]{6}", severity: "high" },
+          ],
+          allowPatterns: ["ACME-000000"],
+        },
+      }),
+      "utf8"
+    );
+
+    const allowedScan = await runCli(
+      ["scan", "-", "--policy", policyPath],
+      JSON.stringify({ note: "Placeholder ACME-000000" })
+    );
+    assert.equal(allowedScan.code, 0);
+
+    const flaggedScan = await runCli(
+      ["scan", "-", "--policy", policyPath],
+      JSON.stringify({ note: "Secret ACME-123456" })
+    );
+    assert.equal(flaggedScan.code, 1);
+    const report = JSON.parse(flaggedScan.stdout);
+    assert.equal(report.findings[0].ruleId, "ACME_TICKET");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

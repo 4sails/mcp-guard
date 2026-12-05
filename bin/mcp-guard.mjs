@@ -76,9 +76,9 @@ Usage:
   mcp-guard demo
       Run a built-in multi-client agency audit (secrets, PII, ACL isolation, prompt injection).
 
-  mcp-guard scan <file.json|-> [--jsonl] [--scopes s1,s2] [--allow-domain agency.dev] [--no-pii]
-                 [--pseudonymize-pii] [--injection-threshold <low|medium|high|critical>]
-                 [--taint-untrusted] [--show-previews]
+  mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
+                 [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
+                 [--injection-threshold <low|medium|high|critical>] [--taint-untrusted] [--show-previews]
       Scan a JSON or JSONL export (or '-' for stdin). Exits 0 if clean, 1 if findings exist, 2 on error.
       Secret previews are omitted by default (SHA-256 hashes only) for CI log safety; pass --show-previews locally.
 
@@ -99,10 +99,12 @@ Usage:
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
 
   mcp-guard wrap <mcp.json> [--dry-run | --apply] [--local] [--server name1,name2] [--policy <path>]
-                 [--allow-domain agency.dev] [--audit-log <path.jsonl>] [--pseudonymize-pii]
-                 [--rehydrate-outbound-pii] [--block-injections] [--no-taint]
+                 [--allow-domain agency.dev] [--audit-log <path.jsonl>] [--injection-threshold <level>]
+                 [--block-min-rules <n>] [--no-pii] [--pseudonymize-pii] [--rehydrate-outbound-pii]
+                 [--redact-outbound-pii] [--block-injections] [--no-taint]
       Safely wrap stdio servers in Cursor, Claude Desktop, or Claude Code mcp.json (dry-run by default;
-      --apply writes changes and creates a .bak backup). Use --local to point to this local CLI binary.
+      --apply writes changes atomically and creates a .bak backup; secrets in env are masked in diff output).
+      Use --local to point to this local CLI binary.
 
   mcp-guard unwrap <mcp.json> [--dry-run | --apply] [--server name1,name2]
       Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
@@ -122,21 +124,210 @@ Options:
 `);
 }
 
+const STRICT_INT_RE = /^\d+$/;
+
+const COMMAND_FLAGS = {
+  demo: { value: new Set(), bool: new Set() },
+  scan: {
+    value: new Set(["--scopes", "--allow-domain", "--injection-threshold", "--policy"]),
+    bool: new Set(["--jsonl", "--no-pii", "--pseudonymize-pii", "--taint-untrusted", "--show-previews"]),
+  },
+  proxy: {
+    value: new Set(["--policy", "--allow-domain", "--audit-log", "--injection-threshold", "--block-min-rules"]),
+    bool: new Set([
+      "--taint-untrusted",
+      "--no-taint",
+      "--block-injections",
+      "--no-pii",
+      "--pseudonymize-pii",
+      "--rehydrate-outbound-pii",
+      "--redact-outbound-pii",
+    ]),
+  },
+  "http-proxy": {
+    value: new Set([
+      "--upstream",
+      "--port",
+      "--host",
+      "--policy",
+      "--allow-domain",
+      "--audit-log",
+      "--injection-threshold",
+      "--block-min-rules",
+    ]),
+    bool: new Set([
+      "--taint-untrusted",
+      "--no-taint",
+      "--block-injections",
+      "--no-pii",
+      "--pseudonymize-pii",
+      "--rehydrate-outbound-pii",
+      "--redact-outbound-pii",
+    ]),
+  },
+  wrap: {
+    value: new Set(["--server", "--policy", "--allow-domain", "--audit-log", "--injection-threshold", "--block-min-rules"]),
+    bool: new Set([
+      "--dry-run",
+      "--apply",
+      "--local",
+      "--block-injections",
+      "--no-taint",
+      "--no-pii",
+      "--pseudonymize-pii",
+      "--rehydrate-outbound-pii",
+      "--redact-outbound-pii",
+    ]),
+  },
+  unwrap: {
+    value: new Set(["--server"]),
+    bool: new Set(["--dry-run", "--apply"]),
+  },
+  init: {
+    value: new Set(["--preset"]),
+    bool: new Set(["--force"]),
+  },
+  "policy test": {
+    value: new Set(),
+    bool: new Set(["--json"]),
+  },
+  audit: {
+    value: new Set(),
+    bool: new Set(["--json"]),
+  },
+};
+
+function validateCommandFlags(cmdName, subArgs) {
+  const spec = COMMAND_FLAGS[cmdName];
+  if (!spec) return;
+  const seenBool = new Set();
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const arg = subArgs[i];
+    if (arg === "-") continue;
+    if (!arg.startsWith("-")) continue;
+
+    const eqIdx = arg.indexOf("=");
+    const flagName = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+    const inlineVal = eqIdx === -1 ? null : arg.slice(eqIdx + 1);
+
+    if (spec.value.has(flagName)) {
+      if (inlineVal !== null) {
+        if (inlineVal.length === 0) {
+          console.error(`Error: missing value for ${flagName}`);
+          process.exit(2);
+        }
+      } else {
+        if (i + 1 >= subArgs.length || subArgs[i + 1].startsWith("--")) {
+          console.error(`Error: missing value for ${flagName}`);
+          process.exit(2);
+        }
+        i++;
+      }
+      continue;
+    }
+
+    if (spec.bool.has(flagName)) {
+      if (inlineVal !== null) {
+        console.error(`Error: flag ${flagName} does not take a value`);
+        process.exit(2);
+      }
+      seenBool.add(flagName);
+      continue;
+    }
+
+    console.error(`Error: unknown flag "${flagName}" for "mcp-guard ${cmdName}". Run "mcp-guard --help" for usage.`);
+    process.exit(2);
+  }
+
+  const conflicts = [
+    ["--apply", "--dry-run"],
+    ["--no-pii", "--pseudonymize-pii"],
+    ["--no-pii", "--rehydrate-outbound-pii"],
+    ["--taint-untrusted", "--no-taint"],
+  ];
+  for (const [a, b] of conflicts) {
+    if (seenBool.has(a) && seenBool.has(b)) {
+      console.error(`Error: conflicting flags ${a} and ${b} cannot be used together.`);
+      process.exit(2);
+    }
+  }
+}
+
 function getFlagValue(args, flag) {
   const prefix = `${flag}=`;
+  let found = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === flag) {
-      if (i + 1 >= args.length) {
+      if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
         console.error(`Error: missing value for ${flag}`);
         process.exit(2);
       }
-      return args[i + 1];
-    }
-    if (args[i].startsWith(prefix)) {
-      return args[i].slice(prefix.length);
+      found = args[i + 1];
+      i++;
+    } else if (args[i].startsWith(prefix)) {
+      const val = args[i].slice(prefix.length);
+      if (val.length === 0) {
+        console.error(`Error: missing value for ${flag}`);
+        process.exit(2);
+      }
+      found = val;
     }
   }
-  return null;
+  return found;
+}
+
+function getAllFlagValues(args, flag) {
+  const prefix = `${flag}=`;
+  const values = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag) {
+      if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+        console.error(`Error: missing value for ${flag}`);
+        process.exit(2);
+      }
+      values.push(args[i + 1]);
+      i++;
+    } else if (args[i].startsWith(prefix)) {
+      const val = args[i].slice(prefix.length);
+      if (val.length === 0) {
+        console.error(`Error: missing value for ${flag}`);
+        process.exit(2);
+      }
+      values.push(val);
+    }
+  }
+  return values;
+}
+
+function parseCommaSeparatedFlags(args, flag, { lowerCase = false } = {}) {
+  const rawValues = getAllFlagValues(args, flag);
+  if (rawValues.length === 0) return null;
+  const items = [];
+  for (const raw of rawValues) {
+    for (const part of raw.split(",")) {
+      const trimmed = lowerCase ? part.trim().toLowerCase() : part.trim();
+      if (trimmed.length > 0) items.push(trimmed);
+    }
+  }
+  return items;
+}
+
+function parseStrictInt(raw, flagName, min, max = Number.MAX_SAFE_INTEGER) {
+  if (!STRICT_INT_RE.test(raw)) {
+    console.error(
+      `Error: invalid ${flagName} "${raw}". Expected an integer${max < Number.MAX_SAFE_INTEGER ? ` ${min}-${max}` : ` >= ${min}`}.`
+    );
+    process.exit(2);
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    console.error(
+      `Error: invalid ${flagName} "${raw}". Expected an integer${max < Number.MAX_SAFE_INTEGER ? ` ${min}-${max}` : ` >= ${min}`}.`
+    );
+    process.exit(2);
+  }
+  return parsed;
 }
 
 function extractPositionalArgs(args) {
@@ -259,6 +450,7 @@ if (cmd === "-v" || cmd === "--version") {
 }
 
 if (cmd === "demo") {
+  validateCommandFlags("demo", args.slice(1));
   const callerScopes = [
     "jira:project:HBR",
     "slack:channel:C04HARBORDEV",
@@ -290,6 +482,7 @@ function sanitizeReportForCli(report, showPreviews) {
 
 if (cmd === "scan") {
   const scanArgs = args.slice(1);
+  validateCommandFlags("scan", scanArgs);
   const positionals = extractPositionalArgs(scanArgs);
   const filePath = positionals[0];
 
@@ -299,22 +492,45 @@ if (cmd === "scan") {
   }
 
   const scopesRaw = getFlagValue(scanArgs, "--scopes");
-  const allowDomainRaw = getFlagValue(scanArgs, "--allow-domain");
-  const injectionThreshold = parseInjectionThreshold(scanArgs);
+  const allowDomains = parseCommaSeparatedFlags(scanArgs, "--allow-domain", { lowerCase: true });
+  const policyPath = getFlagValue(scanArgs, "--policy");
+  let policy = null;
+  if (policyPath) {
+    try {
+      policy = loadPolicyFile(policyPath);
+    } catch (err) {
+      console.error(`Error: failed to load policy "${policyPath}": ${err?.message || err}`);
+      process.exit(2);
+    }
+  }
+
+  const thresholdRaw = getFlagValue(scanArgs, "--injection-threshold");
+  const injectionThreshold =
+    thresholdRaw !== null
+      ? parseInjectionThreshold(scanArgs)
+      : (policy?.injection?.threshold ?? "medium");
   const forceJsonl = scanArgs.includes("--jsonl");
   const showPreviews = scanArgs.includes("--show-previews");
 
-  const pseudonymizePii = scanArgs.includes("--pseudonymize-pii");
+  const redactPii = scanArgs.includes("--no-pii")
+    ? false
+    : (policy?.redaction?.redactPii ?? true);
+  const pseudonymizePii = scanArgs.includes("--pseudonymize-pii")
+    ? true
+    : (policy?.redaction?.pseudonymizePii ?? false);
   const guardOpts = {
     callerScopes: scopesRaw ? scopesRaw.split(",").map((s) => s.trim()).filter(Boolean) : null,
-    redactPii: !scanArgs.includes("--no-pii"),
+    redactPii,
     pseudonymizePii,
     pseudonymizer: pseudonymizePii ? createPiiPseudonymizer() : null,
-    allowEmailDomains: allowDomainRaw
-      ? allowDomainRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
-      : [],
+    allowEmailDomains: allowDomains ?? policy?.redaction?.allowEmailDomains ?? [],
+    disabledRules: policy?.redaction?.disabledRules ?? null,
+    customRules: policy?.redaction?.customRules ?? null,
+    allowPatterns: policy?.redaction?.allowPatterns ?? null,
     injectionThreshold,
-    taintUntrusted: scanArgs.includes("--taint-untrusted"),
+    taintUntrusted: scanArgs.includes("--taint-untrusted")
+      ? true
+      : (policy?.injection?.taintUntrusted ?? false),
   };
 
   const raw = readInputSource(filePath);
@@ -359,6 +575,7 @@ if (cmd === "scan") {
 
 if (cmd === "wrap" || cmd === "unwrap") {
   const wrapArgs = args.slice(1);
+  validateCommandFlags(cmd, wrapArgs);
   const positionals = extractPositionalArgs(wrapArgs);
   const configPath = positionals[0];
 
@@ -367,16 +584,25 @@ if (cmd === "wrap" || cmd === "unwrap") {
     process.exit(2);
   }
 
-  const apply = wrapArgs.includes("--apply") && !wrapArgs.includes("--dry-run");
-  const serverRaw = getFlagValue(wrapArgs, "--server");
-  const servers = serverRaw
-    ? serverRaw.split(",").map((s) => s.trim()).filter(Boolean)
-    : null;
+  const apply = wrapArgs.includes("--apply");
+  const servers = parseCommaSeparatedFlags(wrapArgs, "--server");
 
   const transformOpts = { apply, servers };
   if (cmd === "wrap") {
     const proxyFlags = [];
-    for (const flag of ["--policy", "--allow-domain", "--audit-log", "--injection-threshold", "--block-min-rules"]) {
+    const allowDomains = parseCommaSeparatedFlags(wrapArgs, "--allow-domain", { lowerCase: true });
+    if (allowDomains && allowDomains.length > 0) {
+      proxyFlags.push("--allow-domain", allowDomains.join(","));
+    }
+    const thresholdRaw = getFlagValue(wrapArgs, "--injection-threshold");
+    if (thresholdRaw !== null) {
+      proxyFlags.push("--injection-threshold", parseInjectionThreshold(wrapArgs));
+    }
+    const blockMinRulesRaw = getFlagValue(wrapArgs, "--block-min-rules");
+    if (blockMinRulesRaw !== null) {
+      proxyFlags.push("--block-min-rules", String(parseStrictInt(blockMinRulesRaw, "--block-min-rules", 1)));
+    }
+    for (const flag of ["--policy", "--audit-log"]) {
       const val = getFlagValue(wrapArgs, flag);
       if (val !== null) proxyFlags.push(flag, val);
     }
@@ -428,6 +654,7 @@ if (cmd === "wrap" || cmd === "unwrap") {
 
 if (cmd === "init") {
   const initArgs = args.slice(1);
+  validateCommandFlags("init", initArgs);
   const positionals = extractPositionalArgs(initArgs);
   const targetPath = positionals[0] || "mcp-guard.json";
   const preset = getFlagValue(initArgs, "--preset") || "default";
@@ -458,6 +685,7 @@ if (cmd === "policy") {
     process.exit(2);
   }
   const policyArgs = args.slice(2);
+  validateCommandFlags("policy test", policyArgs);
   const positionals = extractPositionalArgs(policyArgs);
   const policyPath = positionals[0];
   const toolName = positionals[1];
@@ -515,6 +743,7 @@ if (cmd === "policy") {
 
 if (cmd === "audit") {
   const auditArgs = args.slice(1);
+  validateCommandFlags("audit", auditArgs);
   const positionals = extractPositionalArgs(auditArgs);
   const logPath = positionals[0];
 
@@ -535,21 +764,16 @@ if (cmd === "audit") {
 }
 
 function parseProxyFlags(flags) {
-  const allowDomainRaw = getFlagValue(flags, "--allow-domain");
+  const allowDomains = parseCommaSeparatedFlags(flags, "--allow-domain", { lowerCase: true });
   const auditLog = getFlagValue(flags, "--audit-log");
   const policyPath = getFlagValue(flags, "--policy") || process.env.MCP_GUARD_POLICY || null;
   const thresholdRaw = getFlagValue(flags, "--injection-threshold");
   const injectionThreshold = thresholdRaw !== null ? parseInjectionThreshold(flags) : undefined;
   const blockMinRulesRaw = getFlagValue(flags, "--block-min-rules");
-  let blockMinRules;
-  if (blockMinRulesRaw !== null) {
-    const parsedMin = Number.parseInt(blockMinRulesRaw, 10);
-    if (!Number.isInteger(parsedMin) || parsedMin < 1) {
-      console.error(`Error: invalid --block-min-rules "${blockMinRulesRaw}". Expected a positive integer.`);
-      process.exit(2);
-    }
-    blockMinRules = parsedMin;
-  }
+  const blockMinRules =
+    blockMinRulesRaw !== null
+      ? parseStrictInt(blockMinRulesRaw, "--block-min-rules", 1)
+      : undefined;
 
   let policy = null;
   if (policyPath) {
@@ -564,9 +788,7 @@ function parseProxyFlags(flags) {
   return {
     policy,
     auditLog,
-    allowEmailDomains: allowDomainRaw
-      ? allowDomainRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
-      : undefined,
+    allowEmailDomains: allowDomains ?? undefined,
     redactPii: flags.includes("--no-pii") ? false : undefined,
     redactOutboundPii: flags.includes("--redact-outbound-pii") ? true : undefined,
     pseudonymizePii: flags.includes("--pseudonymize-pii") ? true : undefined,
@@ -584,6 +806,7 @@ function parseProxyFlags(flags) {
 
 if (cmd === "http-proxy") {
   const flags = args.slice(1);
+  validateCommandFlags("http-proxy", flags);
   const upstream = getFlagValue(flags, "--upstream");
   if (!upstream) {
     console.error("Error: specify --upstream <https://...> (e.g. mcp-guard http-proxy --upstream https://mcp.example.com --port 8787)");
@@ -591,14 +814,7 @@ if (cmd === "http-proxy") {
   }
   const host = getFlagValue(flags, "--host") || "127.0.0.1";
   const portRaw = getFlagValue(flags, "--port");
-  let port = 8787;
-  if (portRaw !== null) {
-    port = Number.parseInt(portRaw, 10);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      console.error(`Error: invalid --port "${portRaw}". Expected an integer 0-65535.`);
-      process.exit(2);
-    }
-  }
+  const port = portRaw !== null ? parseStrictInt(portRaw, "--port", 0, 65535) : 8787;
 
   const proxyOpts = parseProxyFlags(flags);
   try {
@@ -624,6 +840,7 @@ if (cmd === "http-proxy") {
     process.exit(2);
   }
   const flags = args.slice(1, sep);
+  validateCommandFlags("proxy", flags);
   const upstreamCmd = args[sep + 1];
   const upstreamArgs = args.slice(sep + 2);
 

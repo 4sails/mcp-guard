@@ -140,3 +140,49 @@ test("CLI wrap --dry-run, wrap --apply (with .bak backup), and unwrap --apply wo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("H6: wrap masks plaintext env secrets in diff output while preserving real env on disk, and detects Windows mcp-guard.cmd", async () => {
+  // Windows global shim detection
+  assert.equal(
+    isWrappedServer({
+      command: "C:\\Users\\dev\\AppData\\Roaming\\npm\\mcp-guard.cmd",
+      args: ["proxy", "--", "npx", "-y", "server"],
+    }),
+    true
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-wrap-mask-"));
+  const cfgPath = join(dir, "mcp.json");
+  const syntheticToken = ["ghp", "WrapMaskTestSecret12345678901234567"].join("_");
+  const initial = {
+    mcpServers: {
+      github: {
+        command: "npx",
+        args: ["-y", "@modelcontextprotocol/server-github"],
+        env: {
+          GITHUB_TOKEN: syntheticToken,
+          SAFE_REF: "${EXISTING_ENV_VAR}",
+        },
+      },
+    },
+  };
+  writeFileSync(cfgPath, `${JSON.stringify(initial, null, 2)}\n`, "utf8");
+
+  try {
+    // Dry-run diff must mask plaintext env secret but keep ${...} placeholder readable
+    const dry = await runCli(["wrap", cfgPath, "--dry-run"]);
+    assert.equal(dry.code, 0);
+    assert.ok(!dry.stdout.includes(syntheticToken), "Plaintext env secret must never appear in wrap diff stdout");
+    assert.ok(dry.stdout.includes("[REDACTED:ENV_SECRET]"));
+    assert.ok(dry.stdout.includes("${EXISTING_ENV_VAR}"));
+
+    // Apply writes atomically and preserves the real env intact on disk
+    const applied = await runCli(["wrap", cfgPath, "--apply"]);
+    assert.equal(applied.code, 0);
+    assert.ok(!applied.stdout.includes(syntheticToken));
+    const onDisk = JSON.parse(readFileSync(cfgPath, "utf8"));
+    assert.equal(onDisk.mcpServers.github.env.GITHUB_TOKEN, syntheticToken);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
