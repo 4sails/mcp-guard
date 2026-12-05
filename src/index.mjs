@@ -61,6 +61,8 @@ import {
   runDoctor,
   formatDoctorReport,
 } from "./doctor.mjs";
+import { runSetupWizard } from "./setup.mjs";
+import { startUiServer } from "./ui.mjs";
 
 export {
   redactText,
@@ -108,6 +110,8 @@ export {
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,
+  runSetupWizard,
+  startUiServer,
 };
 
 /**
