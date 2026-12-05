@@ -84,7 +84,6 @@ export interface RedactTextOptions {
   redactPii?: boolean;
   pseudonymizePii?: boolean;
   pseudonymizer?: PiiPseudonymizer | null;
-  rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
   detectHighEntropy?: boolean;
   disabledRules?: Iterable<string> | null;
@@ -411,6 +410,7 @@ export interface UnwrapConfigResult {
 
 export interface ApplyWrapOptions extends WrapConfigOptions {
   apply?: boolean;
+  maskSecrets?: boolean;
 }
 
 export interface ApplyWrapResult {
@@ -452,7 +452,6 @@ export interface GuardMcpOptions {
   redactPii?: boolean;
   pseudonymizePii?: boolean;
   pseudonymizer?: PiiPseudonymizer | null;
-  rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
   disabledRules?: Iterable<string> | null;
   customRules?: CustomRedactionRuleInput[] | null;

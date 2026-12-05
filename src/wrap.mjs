@@ -3,7 +3,8 @@
  * Cursor (.cursor/mcp.json), Claude Desktop (claude_desktop_config.json),
  * Claude Code (.mcp.json), and VS Code (.vscode/mcp.json).
  */
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { redactText } from "./redact.mjs";
 
 const DEFAULT_WRAPPER_CMD = "npx";
 const DEFAULT_WRAPPER_ARGS = ["-y", "@4sails/mcp-guard"];
@@ -35,7 +36,9 @@ export function isWrappedServer(entry) {
   if (!beforeSep.includes("proxy")) return false;
 
   const cmd = entry.command.toLowerCase();
-  if (cmd.endsWith("mcp-guard") || cmd.endsWith("mcp-guard.mjs")) return true;
+  if (cmd.endsWith("mcp-guard") || cmd.endsWith("mcp-guard.mjs") || cmd.endsWith("mcp-guard.cmd")) {
+    return true;
+  }
   if (
     beforeSep.some(
       (a) =>
@@ -43,6 +46,7 @@ export function isWrappedServer(entry) {
         (a === "@4sails/mcp-guard" ||
           a.startsWith("@4sails/mcp-guard@") ||
           a.endsWith("mcp-guard.mjs") ||
+          a.endsWith("mcp-guard.cmd") ||
           a.endsWith("mcp-guard"))
     )
   ) {
@@ -227,12 +231,53 @@ function chooseBackupPath(filePath) {
   return `${filePath}.${stamp}.bak`;
 }
 
+const ENV_PLACEHOLDER_RE = /^\$\{[^}]+\}$/;
+
+function maskConfigSecretsForDiff(config, serversKey) {
+  const servers = config[serversKey];
+  if (!servers || typeof servers !== "object") return config;
+  const maskedServers = {};
+  for (const [name, entry] of Object.entries(servers)) {
+    if (entry && typeof entry === "object" && entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+      const maskedEnv = {};
+      for (const [k, v] of Object.entries(entry.env)) {
+        if (typeof v === "string" && v.length > 0 && !ENV_PLACEHOLDER_RE.test(v.trim())) {
+          maskedEnv[k] = "[REDACTED:ENV_SECRET]";
+        } else {
+          maskedEnv[k] = v;
+        }
+      }
+      maskedServers[name] = { ...entry, env: maskedEnv };
+    } else {
+      maskedServers[name] = entry;
+    }
+  }
+  return { ...config, [serversKey]: maskedServers };
+}
+
+function writeFileAtomically(filePath, content) {
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 /**
  * Reads an MCP config file, computes wrap/unwrap transformation + diff,
- * and if `options.apply` is true, creates a `.bak` backup before writing.
+ * and if `options.apply` is true, creates a `.bak` backup before writing atomically.
+ * By default (`maskSecrets: true`), plaintext `env` values and inline secrets are masked
+ * in the returned `diff` string without mutating the actual written config.
  */
 export function applyMcpConfigTransform(filePath, mode, options = {}) {
-  const { apply = false, ...transformOpts } = options;
+  const { apply = false, maskSecrets = true, ...transformOpts } = options;
   const rawBefore = readFileSync(filePath, "utf8");
   let parsed;
   try {
@@ -246,15 +291,26 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
       ? wrapMcpConfig(parsed, transformOpts)
       : unwrapMcpConfig(parsed, transformOpts);
 
-  const formattedBefore = `${JSON.stringify(parsed, null, 2)}\n`;
   const formattedAfter = `${JSON.stringify(result.config, null, 2)}\n`;
-  const diff = formatJsonDiff(formattedBefore, formattedAfter, filePath);
+
+  let diffBeforeText;
+  let diffAfterText;
+  if (maskSecrets) {
+    const maskedBefore = maskConfigSecretsForDiff(parsed, result.serversKey);
+    const maskedAfter = maskConfigSecretsForDiff(result.config, result.serversKey);
+    diffBeforeText = redactText(`${JSON.stringify(maskedBefore, null, 2)}\n`, { redactPii: false }).text;
+    diffAfterText = redactText(`${JSON.stringify(maskedAfter, null, 2)}\n`, { redactPii: false }).text;
+  } else {
+    diffBeforeText = `${JSON.stringify(parsed, null, 2)}\n`;
+    diffAfterText = formattedAfter;
+  }
+  const diff = formatJsonDiff(diffBeforeText, diffAfterText, filePath);
 
   let backupPath = null;
   if (apply && result.changed) {
     backupPath = chooseBackupPath(filePath);
     copyFileSync(filePath, backupPath);
-    writeFileSync(filePath, formattedAfter, "utf8");
+    writeFileAtomically(filePath, formattedAfter);
   }
 
   return {
