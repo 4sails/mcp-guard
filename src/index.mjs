@@ -56,6 +56,11 @@ import {
   formatJsonDiff,
   applyMcpConfigTransform,
 } from "./wrap.mjs";
+import {
+  discoverMcpConfigs,
+  runDoctor,
+  formatDoctorReport,
+} from "./doctor.mjs";
 
 export {
   redactText,
@@ -100,6 +105,9 @@ export {
   unwrapMcpConfig,
   formatJsonDiff,
   applyMcpConfigTransform,
+  discoverMcpConfigs,
+  runDoctor,
+  formatDoctorReport,
 };
 
 /**

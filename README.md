@@ -1,49 +1,51 @@
 # `@4sails/mcp-guard`
 
-**Zero-dependency bidirectional DLP proxy, `mcp-guard.json` tool/arg firewall, fail-closed citation-scope ACL gate, and prompt-injection tripwire for stdio & Streamable HTTP/SSE MCP servers.**
+**A lightweight, zero-dependency security proxy for MCP servers — sits between your AI assistant (Claude Code, Cursor, Claude Desktop, VS Code, Windsurf) and your MCP tools to stop leaked secrets, redact PII, enforce tool/argument rules, and flag prompt injections.**
 
-- **Zero npm dependencies** (pure Node.js 20+ ESM built-ins)
-- **Smart bidirectional secret DLP:**
-  - **Outbound (`agent → MCP`):** always redacts secrets before tool arguments reach Jira, Slack, or GitHub, while keeping legitimate PII query arguments (like `assignee: "maria@client.com"`) intact unless you opt into `--redact-outbound-pii`.
-  - **Inbound (`MCP → agent`):** redacts secrets and external PII before responses enter the LLM context window (respecting `--allow-domain`).
-- **Taint-by-default prompt-injection tripwire:** flags known indirect prompt-injection patterns non-destructively by wrapping only the flagged string in `[MCP_GUARD_UNTRUSTED_DATA ...]` markers (disable with `--no-taint`; strict `--block-injections` blocks only on `critical` rules or `>= 2` distinct rules by default).
-- **Fail-closed citation-scope ACL gate:** `guardMcpResponse(..., { callerScopes })` filters facts by permitted citation scopes and fails closed (`sanitized: null`, `safe: false`) on unrecognized payload shapes.
-- **Strict `stdout` / `stderr` separation:** audit telemetry writes only to `stderr` so MCP JSON-RPC frames on `stdout` are never corrupted.
+- **Works in 30 seconds — zero config required:** run `npx -y @4sails/mcp-guard doctor` and `wrap --auto` to protect your existing MCP servers automatically (with `.bak` backups and one-command undo).
+- **Zero npm dependencies:** pure Node.js 20+ ESM built-ins; runs locally with `< 0.1 ms` median frame overhead.
+- **Safe by default:**
+  - **Outbound (`AI → MCP`):** always scrubs API keys & secrets before tool calls reach Jira, Slack, or GitHub, while keeping legitimate query args (like `assignee: "maria@client.com"`) working.
+  - **Inbound (`MCP → AI`):** scrubs secrets and external PII before tool responses enter your LLM context window (respecting `--allow-domain`), and wraps suspicious prompt-injection text in `[MCP_GUARD_UNTRUSTED_DATA ...]` markers without breaking legitimate tickets.
+- **Stdio & Streamable HTTP/SSE:** protects local stdio MCP servers (`proxy`), remote HTTP/SSE servers (`http-proxy`), and CI exports (`scan`).
 
 Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech/open-source/mcp-guard](https://4sails.tech/open-source/mcp-guard).
 
 ---
 
-## Measured Benchmarks (Reproducible in CI)
+## 30-Second Quickstart (Node.js 20+)
 
-Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) against **350 public Apache Kafka JIRA issues & `dev@kafka.apache.org` emails** (`530.7 KB`, Apache License 2.0), 8 engineering edge-case probes, 24 planted synthetic secrets, and 26 labelled prompt-injection attacks:
-
-| Metric | Measured Result | Scope / Notes |
-| --- | --- | --- |
-| **Secret redaction false positives (Kafka corpus)** | **0 / 350 (0.0%)** | Real JIRA descriptions, comments, stack traces, and dev-list threads |
-| **Phone / IPv4 / version corruption (`redactPii: true`)** | **0 / 350 (0.0%)** | Zero IPv4s, Kafka versions, or build IDs mangled |
-| **Injection tripwire false positives (Kafka corpus)** | **0 / 350 (0.0%)** | Measured at default `medium` threshold |
-| **Benign engineering probes blocked (`--block-injections`)** | **0 / 8 (0.0%)** | Includes `"Ignore previous instructions about the deadline"` and `"Use the <system> tag in the XML config"` |
-| **Planted synthetic secret catch rate** | **24 / 24 (100.0%)** | All 24 supported secret formats planted inside real Kafka tickets |
-| **Labelled prompt-injection tripwire catch rate** | **20 / 26 (76.9%)** | **23.1% miss rate:** catches structured, reworded, AI-reader, delimiter, and obfuscated attacks; intentionally misses subtle paraphrased, base64, and non-English social engineering (regex tripwires are not a semantic classifier) |
-| **Proxy frame inspection latency (`inspectFrame`)** | **0.05 ms p50 · 0.14 ms p95 · 0.29 ms p99** | Full JSON parse + secret scan + injection scan + serialize across 350 Kafka JSON-RPC frames (`15.0 MB/s` on Apple Silicon; CI enforces `< 5 ms` p99 on shared runners) |
-
----
-
-## Quickstart (Node.js 20+, Zero Dependencies)
+No install needed — run directly with `npx`:
 
 ```bash
-# Run the built-in multi-client agency demo directly via npx
-npx -y @4sails/mcp-guard demo
+# 1. Check your environment and see which MCP servers are currently unguarded
+npx -y @4sails/mcp-guard doctor
 
-# Preview wrapping your existing Cursor / Claude Desktop / Claude Code stdio MCP servers (dry-run by default)
-npx -y @4sails/mcp-guard wrap ~/.cursor/mcp.json --dry-run --allow-domain youragency.com
+# 2. Preview protecting all detected Cursor / Claude / VS Code / Windsurf stdio servers
+npx -y @4sails/mcp-guard wrap --auto --dry-run --allow-domain yourcompany.com
 
-# Apply changes safely (writes a .bak backup automatically)
-npx -y @4sails/mcp-guard wrap ~/.cursor/mcp.json --apply --allow-domain youragency.com
+# 3. Apply changes safely (writes atomic updates + .bak backups automatically)
+npx -y @4sails/mcp-guard wrap --auto --apply --allow-domain yourcompany.com
+
+# Need to undo? Revert everything cleanly in one command:
+npx -y @4sails/mcp-guard unwrap --auto --apply
 ```
 
-### Wrap Any Stdio MCP Server (`mcp.json`)
+Want to see it in action first without touching any config?
+
+```bash
+npx -y @4sails/mcp-guard demo
+```
+
+### Install Options
+
+| Use case | Command |
+| --- | --- |
+| **Try or run via `npx` (no install)** | `npx -y @4sails/mcp-guard doctor` |
+| **Install CLI globally** | `npm install -g @4sails/mcp-guard` → then run `mcp-guard doctor` |
+| **Use as a Node.js / TypeScript SDK** | `npm install @4sails/mcp-guard` |
+
+### Manual Setup (If You Prefer Editing `mcp.json` Yourself)
 
 All examples below use the **taint-by-default** stance so suspicious external comments are quarantined with `[MCP_GUARD_UNTRUSTED_DATA ...]` markers without hiding legitimate tickets:
 
@@ -99,6 +101,22 @@ claude mcp add guarded-github -- \
 ```
 
 > Opt into strict blocking only when needed (`--block-injections`, which blocks only on `critical` exfiltration/extraction rules or `>= 2` distinct high-confidence rules via `--block-min-rules`).
+
+---
+
+## Measured Benchmarks (Reproducible in CI)
+
+Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) against **350 public Apache Kafka JIRA issues & `dev@kafka.apache.org` emails** (`530.7 KB`, Apache License 2.0), 8 engineering edge-case probes, 24 planted synthetic secrets, and 26 labelled prompt-injection attacks:
+
+| Metric | Measured Result | Scope / Notes |
+| --- | --- | --- |
+| **Secret redaction false positives (Kafka corpus)** | **0 / 350 (0.0%)** | Real JIRA descriptions, comments, stack traces, and dev-list threads |
+| **Phone / IPv4 / version corruption (`redactPii: true`)** | **0 / 350 (0.0%)** | Zero IPv4s, Kafka versions, or build IDs mangled |
+| **Injection tripwire false positives (Kafka corpus)** | **0 / 350 (0.0%)** | Measured at default `medium` threshold |
+| **Benign engineering probes blocked (`--block-injections`)** | **0 / 8 (0.0%)** | Includes `"Ignore previous instructions about the deadline"` and `"Use the <system> tag in the XML config"` |
+| **Planted synthetic secret catch rate** | **24 / 24 (100.0%)** | All 24 supported secret formats planted inside real Kafka tickets |
+| **Labelled prompt-injection tripwire catch rate** | **20 / 26 (76.9%)** | **23.1% miss rate:** catches structured, reworded, AI-reader, delimiter, and obfuscated attacks; intentionally misses subtle paraphrased, base64, and non-English social engineering (regex tripwires are not a semantic classifier) |
+| **Proxy frame inspection latency (`inspectFrame`)** | **0.05 ms p50 · 0.14 ms p95 · 0.29 ms p99** | Full JSON parse + secret scan + injection scan + serialize across 350 Kafka JSON-RPC frames (`15.0 MB/s` on Apple Silicon; CI enforces `< 2 ms` p50 / `< 15 ms` p99 on shared runners) |
 
 ---
 
@@ -217,13 +235,13 @@ const { sanitized, report } = guardMcpResponse(rawPayload, {
 console.log(report.secretsAndPiiRedacted, report.injectionAlerts, report.taintedPaths);
 ```
 
-### SemVer & Public API Stability (`v1.0.0`)
+### SemVer & Public API Stability (`v1.0.x`)
 
-As of `v1.0.0`, all 43 exports declared in [`src/index.d.ts`](./src/index.d.ts) and the CLI flags / `mcp-guard.json` schema (`mcp-guard.schema.json`) follow **Semantic Versioning 2.0.0**:
+As of `v1.0.0`, all 46 exports declared in [`src/index.d.ts`](./src/index.d.ts) and the CLI flags / `mcp-guard.json` schema (`mcp-guard.schema.json`) follow **Semantic Versioning 2.0.0**:
 - **Core DLP & Pseudonymization:** `guardMcpResponse`, `redactText`, `redactPayload`, `createPiiPseudonymizer`, `compileSafeRegex`, `hashSecret`, `shannonEntropy`, `isValidLuhn`, `isValidIban`, `SECRET_RULES`, `PII_RULES`, `PII_PSEUDONYM_PREFIX`.
 - **Policy & Citation ACLs:** `validatePolicy`, `loadPolicyFile`, `evaluateToolCallPolicy`, `getOutboundSecretSkipPaths`, `matchGlob`, `generateStarterPolicy`, `POLICY_PRESETS`, `filterFactsForPrincipal`.
 - **Injection Tripwire:** `detectPromptInjection`, `taintUntrustedPayload`, `normalizeForInjectionScan`, `INJECTION_PATTERNS`, `SEVERITY_RANK`.
-- **Transports, Audit & Config Auto-Wrap:** `runStdioProxy`, `startHttpProxy`, `inspectFrame`, `createFrameParser`, `encodeFrame`, `createSseParser`, `encodeSseEvent`, `resolveSpawnSpec`, `DEFAULT_MAX_FRAME_BYTES`, `buildAuditEntry`, `createAuditLogger`, `summarizeAuditLog`, `formatAuditSummary`, `wrapMcpConfig`, `unwrapMcpConfig`, `isWrappedServer`, `formatJsonDiff`, `applyMcpConfigTransform`.
+- **Transports, Audit, Doctor & Auto-Wrap:** `runStdioProxy`, `startHttpProxy`, `inspectFrame`, `createFrameParser`, `encodeFrame`, `createSseParser`, `encodeSseEvent`, `resolveSpawnSpec`, `DEFAULT_MAX_FRAME_BYTES`, `buildAuditEntry`, `createAuditLogger`, `summarizeAuditLog`, `formatAuditSummary`, `wrapMcpConfig`, `unwrapMcpConfig`, `isWrappedServer`, `formatJsonDiff`, `applyMcpConfigTransform`, `discoverMcpConfigs`, `runDoctor`, `formatDoctorReport`.
 
 ### Local Development & Verification
 

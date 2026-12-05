@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-05
+
+Onboarding, accessibility, and v1.0.0 security-audit hardening release.
+
+### Added
+- **Zero-config onboarding (`mcp-guard doctor` & `wrap --auto` / `unwrap --auto`) (`src/doctor.mjs`, `bin/mcp-guard.mjs`):**
+  - Added `discoverMcpConfigs()`, `runDoctor()`, and `formatDoctorReport()` to automatically discover Cursor, Claude Desktop, Claude Code, VS Code, and Windsurf MCP configs on macOS, Linux, and Windows, report unguarded servers and plaintext `env` keys (without echoing secret values), validate `mcp-guard.json`, and print exact copy-pasteable next commands.
+  - Added `--auto` to `mcp-guard wrap` and `mcp-guard unwrap` so users can preview and protect (or revert) all detected stdio MCP servers in one command without looking up config file paths.
+  - Added subcommand `--help` / `-h` support, typo suggestions (`Did you mean "doctor"?`), and a 30-second Quickstart-first `README.md` + CLI help layout.
+
 ### Security
 - **Masked plaintext `env` secrets in `mcp-guard wrap`/`unwrap` diff output (`src/wrap.mjs`):** `applyMcpConfigTransform` now masks plaintext `env` values (preserving `${VAR}` placeholders) and redacts inline secrets in returned diffs while keeping the actual config intact on disk, writes `--apply` updates atomically via temp file + rename, and recognizes Windows `mcp-guard.cmd` shims.
 - **Fixed outbound `redactOutboundPii` + `rehydrateOutboundPii` ordering (`src/proxy.mjs`):** Outbound redaction now runs before session token re-hydration so newly introduced raw PII and secrets are always scrubbed even when an earlier session token is re-hydrated in the same request.

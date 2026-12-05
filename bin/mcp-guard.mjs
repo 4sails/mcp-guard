@@ -14,6 +14,9 @@ import {
   POLICY_PRESETS,
   generateStarterPolicy,
   applyMcpConfigTransform,
+  discoverMcpConfigs,
+  runDoctor,
+  formatDoctorReport,
   SEVERITY_RANK,
 } from "../src/index.mjs";
 
@@ -70,26 +73,39 @@ const VALUE_FLAGS = new Set([
 ]);
 
 function printHelp() {
-  console.log(`mcp-guard v${VERSION} — Zero-dependency bidirectional MCP firewall & scanner (by 4sails.tech)
+  console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
-Usage:
+Quick Start (30 seconds):
+  mcp-guard doctor [--policy <mcp-guard.json>] [--json]
+      Check Node.js, discover Cursor / Claude Desktop / Claude Code / VS Code / Windsurf MCP configs,
+      and list unguarded servers + exact next commands.
+
+  mcp-guard wrap --auto [--dry-run | --apply] [--allow-domain agency.dev]
+      Auto-discover and protect all stdio MCP servers in one command (dry-run by default; --apply
+      creates a .bak backup automatically; run "mcp-guard unwrap --auto --apply" to undo).
+
   mcp-guard demo
-      Run a built-in multi-client agency audit (secrets, PII, ACL isolation, prompt injection).
+      Run a 5-second built-in agency demo (secrets, PII, ACL isolation, prompt injection).
 
-  mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
-                 [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
-                 [--injection-threshold <low|medium|high|critical>] [--taint-untrusted] [--show-previews]
-      Scan a JSON or JSONL export (or '-' for stdin). Exits 0 if clean, 1 if findings exist, 2 on error.
-      Secret previews are omitted by default (SHA-256 hashes only) for CI log safety; pass --show-previews locally.
+  mcp-guard init [mcp-guard.json] [--preset default|github|jira|slack|strict] [--force]
+      Create a starter mcp-guard.json policy (with editor autocomplete via mcp-guard.schema.json).
+
+Runtime & CI Commands:
+  mcp-guard wrap <mcp.json> [--dry-run | --apply] [--auto] [--local] [--server name1,name2]
+                 [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
+                 [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
+                 [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                 [--block-injections] [--no-taint]
+      Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
+
+  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2]
+      Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
 
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
                   [--block-min-rules <n>] [--injection-threshold <low|medium|high|critical>] [--no-pii]
                   [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
                   [--allow-domain agency.dev] [--audit-log <path.jsonl>] -- <upstream-mcp-command> [args...]
-      Wrap any stdio MCP server: enforces mcp-guard.json tool/arg policies before execution, scrubs outbound
-      secrets (opt-in PII via --redact-outbound-pii), scrubs inbound secrets/PII (or deterministically
-      pseudonymizes PII per session with --pseudonymize-pii; opt-in outbound re-hydration via
-      --rehydrate-outbound-pii), and taints flagged fields.
+      Wrap any stdio MCP server directly on stdin/stdout.
 
   mcp-guard http-proxy --upstream <https://...> [--port 8787] [--host 127.0.0.1]
                        [--policy <mcp-guard.json>] [--audit-log <path.jsonl>] [--allow-domain agency.dev]
@@ -98,19 +114,10 @@ Usage:
                        [--rehydrate-outbound-pii] [--redact-outbound-pii]
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
 
-  mcp-guard wrap <mcp.json> [--dry-run | --apply] [--local] [--server name1,name2] [--policy <path>]
-                 [--allow-domain agency.dev] [--audit-log <path.jsonl>] [--injection-threshold <level>]
-                 [--block-min-rules <n>] [--no-pii] [--pseudonymize-pii] [--rehydrate-outbound-pii]
-                 [--redact-outbound-pii] [--block-injections] [--no-taint]
-      Safely wrap stdio servers in Cursor, Claude Desktop, or Claude Code mcp.json (dry-run by default;
-      --apply writes changes atomically and creates a .bak backup; secrets in env are masked in diff output).
-      Use --local to point to this local CLI binary.
-
-  mcp-guard unwrap <mcp.json> [--dry-run | --apply] [--server name1,name2]
-      Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
-
-  mcp-guard init [mcp-guard.json] [--preset default|github|jira|slack|strict] [--force]
-      Scaffold a starter mcp-guard.json policy referencing mcp-guard.schema.json (refuses overwrite without --force).
+  mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
+                 [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
+                 [--injection-threshold <low|medium|high|critical>] [--taint-untrusted] [--show-previews]
+      Scan a JSON or JSONL export (or '-' for stdin). Exits 0 if clean, 1 if findings exist, 2 on error.
 
   mcp-guard policy test <mcp-guard.json> <toolName> ['{"arg":"val"}'] [--json]
       Dry-run a tool call against mcp-guard.json offline. Exits 0 if allowed, 1 if denied, 2 on error.
@@ -126,7 +133,49 @@ Options:
 
 const STRICT_INT_RE = /^\d+$/;
 
+const KNOWN_COMMANDS = [
+  "doctor",
+  "demo",
+  "scan",
+  "proxy",
+  "http-proxy",
+  "wrap",
+  "unwrap",
+  "init",
+  "policy",
+  "audit",
+];
+
+function suggestCommand(input) {
+  let best = null;
+  let bestDist = 3;
+  for (const candidate of KNOWN_COMMANDS) {
+    const a = input.toLowerCase();
+    const b = candidate;
+    const dp = Array.from({ length: a.length + 1 }, (_, i) => i);
+    for (let j = 1; j <= b.length; j++) {
+      let prev = dp[0];
+      dp[0] = j;
+      for (let i = 1; i <= a.length; i++) {
+        const tmp = dp[i];
+        dp[i] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[i], dp[i - 1]);
+        prev = tmp;
+      }
+    }
+    const dist = dp[a.length];
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 const COMMAND_FLAGS = {
+  doctor: {
+    value: new Set(["--policy"]),
+    bool: new Set(["--json"]),
+  },
   demo: { value: new Set(), bool: new Set() },
   scan: {
     value: new Set(["--scopes", "--allow-domain", "--injection-threshold", "--policy"]),
@@ -168,6 +217,7 @@ const COMMAND_FLAGS = {
   wrap: {
     value: new Set(["--server", "--policy", "--allow-domain", "--audit-log", "--injection-threshold", "--block-min-rules"]),
     bool: new Set([
+      "--auto",
       "--dry-run",
       "--apply",
       "--local",
@@ -181,7 +231,7 @@ const COMMAND_FLAGS = {
   },
   unwrap: {
     value: new Set(["--server"]),
-    bool: new Set(["--dry-run", "--apply"]),
+    bool: new Set(["--auto", "--dry-run", "--apply"]),
   },
   init: {
     value: new Set(["--preset"]),
@@ -198,6 +248,10 @@ const COMMAND_FLAGS = {
 };
 
 function validateCommandFlags(cmdName, subArgs) {
+  if (subArgs.includes("-h") || subArgs.includes("--help")) {
+    printHelp();
+    process.exit(0);
+  }
   const spec = COMMAND_FLAGS[cmdName];
   if (!spec) return;
   const seenBool = new Set();
@@ -449,6 +503,20 @@ if (cmd === "-v" || cmd === "--version") {
   process.exit(0);
 }
 
+if (cmd === "doctor") {
+  const doctorArgs = args.slice(1);
+  validateCommandFlags("doctor", doctorArgs);
+  const policyPath = getFlagValue(doctorArgs, "--policy");
+  const asJson = doctorArgs.includes("--json");
+  const report = runDoctor({ policyPath });
+  if (asJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    process.stdout.write(formatDoctorReport(report));
+  }
+  process.exit(report.ok ? 0 : 1);
+}
+
 if (cmd === "demo") {
   validateCommandFlags("demo", args.slice(1));
   const callerScopes = [
@@ -577,10 +645,31 @@ if (cmd === "wrap" || cmd === "unwrap") {
   const wrapArgs = args.slice(1);
   validateCommandFlags(cmd, wrapArgs);
   const positionals = extractPositionalArgs(wrapArgs);
+  const autoDiscover = wrapArgs.includes("--auto");
   const configPath = positionals[0];
 
-  if (!configPath) {
-    console.error(`Error: specify an mcp.json path (e.g. mcp-guard ${cmd} ~/.cursor/mcp.json --dry-run)`);
+  if (autoDiscover && configPath) {
+    console.error(`Error: pass either an explicit mcp.json path OR --auto, not both.`);
+    process.exit(2);
+  }
+
+  let targetPaths;
+  if (autoDiscover) {
+    const discovered = discoverMcpConfigs({ onlyExisting: true });
+    if (discovered.length === 0) {
+      console.log(
+        "No MCP client configs detected in standard Cursor, Claude Desktop, Claude Code, VS Code, or Windsurf paths."
+      );
+      console.log('Run "mcp-guard doctor" for diagnostics, or pass a specific path: mcp-guard wrap <path/to/mcp.json> --dry-run');
+      process.exit(0);
+    }
+    targetPaths = discovered.map((d) => d.path);
+  } else if (configPath) {
+    targetPaths = [configPath];
+  } else {
+    console.error(
+      `Error: specify an mcp.json path or pass --auto (e.g. mcp-guard ${cmd} --auto --dry-run)`
+    );
     process.exit(2);
   }
 
@@ -625,24 +714,32 @@ if (cmd === "wrap" || cmd === "unwrap") {
   }
 
   try {
-    const res = applyMcpConfigTransform(configPath, cmd, transformOpts);
-    if (res.diff) {
-      process.stdout.write(res.diff);
+    let anyChanged = false;
+    for (const filePath of targetPaths) {
+      if (targetPaths.length > 1) {
+        console.log(`\n=== ${filePath} ===`);
+      }
+      const res = applyMcpConfigTransform(filePath, cmd, transformOpts);
+      if (res.changed) anyChanged = true;
+      if (res.diff) {
+        process.stdout.write(res.diff);
+      }
+      if (cmd === "wrap") {
+        console.log(
+          `Summary: wrapped=${res.wrapped.length} already_wrapped=${res.alreadyWrapped.length} skipped=${res.skipped.length}`
+        );
+      } else {
+        console.log(
+          `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
+        );
+      }
+      if (res.applied) {
+        console.log(`Updated ${filePath} (backup saved to ${res.backupPath})`);
+      }
     }
-    if (cmd === "wrap") {
-      console.log(
-        `Summary: wrapped=${res.wrapped.length} already_wrapped=${res.alreadyWrapped.length} skipped=${res.skipped.length}`
-      );
-    } else {
-      console.log(
-        `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
-      );
-    }
-    if (res.applied) {
-      console.log(`Updated ${configPath} (backup saved to ${res.backupPath})`);
-    } else if (res.changed) {
+    if (!apply && anyChanged) {
       console.log("Dry run only — re-run with --apply to write changes (creates .bak backup).");
-    } else {
+    } else if (!anyChanged) {
       console.log("No changes needed.");
     }
     process.exit(0);
@@ -835,7 +932,15 @@ if (cmd === "http-proxy") {
   }
 } else if (cmd === "proxy") {
   const sep = args.indexOf("--");
-  if (sep === -1 || sep + 1 >= args.length) {
+  if (sep === -1) {
+    if (args.includes("-h") || args.includes("--help")) {
+      printHelp();
+      process.exit(0);
+    }
+    console.error("Error: specify an upstream command after '--' (e.g. mcp-guard proxy -- npx some-mcp-server)");
+    process.exit(2);
+  }
+  if (sep + 1 >= args.length) {
     console.error("Error: specify an upstream command after '--' (e.g. mcp-guard proxy -- npx some-mcp-server)");
     process.exit(2);
   }
@@ -846,7 +951,10 @@ if (cmd === "http-proxy") {
 
   runStdioProxy(upstreamCmd, upstreamArgs, parseProxyFlags(flags));
 } else {
-  console.error(`Unknown command: ${cmd}`);
-  printHelp();
+  const suggestion = suggestCommand(cmd);
+  console.error(
+    `Unknown command: ${cmd}${suggestion ? `. Did you mean "${suggestion}"?` : ""}`
+  );
+  console.error('Run "mcp-guard --help" to see all available commands.');
   process.exit(2);
 }

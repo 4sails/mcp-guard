@@ -600,6 +600,70 @@ export declare function applyMcpConfigTransform(
   options?: ApplyWrapOptions
 ): ApplyWrapResult;
 
+export interface DiscoverMcpConfigsOptions {
+  homeDir?: string;
+  cwd?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  onlyExisting?: boolean;
+}
+
+export interface DiscoveredMcpConfig {
+  client: string;
+  scope: "project" | "global";
+  path: string;
+  exists: boolean;
+}
+
+export interface DoctorConfigInspection extends DiscoveredMcpConfig {
+  valid: boolean;
+  error: string | null;
+  serversKey: "mcpServers" | "servers" | null;
+  totalServers: number;
+  wrapped: string[];
+  unwrapped: string[];
+  remote: string[];
+  plaintextEnvVars: string[];
+}
+
+export interface DoctorOptions extends DiscoverMcpConfigsOptions {
+  nodeVersion?: string;
+  policyPath?: string | null;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  node: {
+    version: string;
+    supported: boolean;
+    required: string;
+  };
+  configs: DoctorConfigInspection[];
+  policy: {
+    path: string;
+    exists: boolean;
+    valid: boolean | null;
+    error: string | null;
+    explicit: boolean;
+  };
+  summary: {
+    configsFound: number;
+    invalidConfigs: number;
+    totalStdio: number;
+    totalWrapped: number;
+    totalUnwrapped: number;
+    totalRemote: number;
+    totalPlaintextEnv: number;
+  };
+  recommendations: string[];
+}
+
+export declare function discoverMcpConfigs(
+  options?: DiscoverMcpConfigsOptions
+): DiscoveredMcpConfig[];
+export declare function runDoctor(options?: DoctorOptions): DoctorReport;
+export declare function formatDoctorReport(report: DoctorReport): string;
+
 export declare function guardMcpResponse<T = unknown>(
   payload: T,
   options?: GuardMcpOptions
