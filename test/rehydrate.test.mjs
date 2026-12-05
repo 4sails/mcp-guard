@@ -210,3 +210,118 @@ test("E2E stdio proxy --pseudonymize-pii --rehydrate-outbound-pii enables full r
     if (child.exitCode === null) child.kill("SIGTERM");
   }
 });
+
+test("H1: redactOutboundPii still scrubs newly introduced raw PII even when an earlier token is re-hydrated in the same payload", () => {
+  const pseudo = createPiiPseudonymizer();
+  pseudo.pseudonymize("EMAIL_ADDRESS", "maria@client.com");
+
+  const frame = inspectFrame(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "jira_add_comment",
+        arguments: {
+          assignee: "[EMAIL_1]",
+          leakSsn: "123-45-6789",
+          leakEmail: "new-leak@other.org",
+          leakKey: SYNTHETIC_AWS,
+        },
+      },
+    }),
+    "agent->mcp",
+    {
+      redactOutboundPii: true,
+      pseudonymizePii: true,
+      pseudonymizer: pseudo,
+      rehydrateOutboundPii: true,
+    }
+  );
+
+  assert.equal(frame.action, "forward");
+  const msg = JSON.parse(frame.output);
+  assert.equal(msg.params.arguments.assignee, "maria@client.com");
+  assert.equal(msg.params.arguments.leakSsn, "[REDACTED:US_SSN]");
+  assert.equal(msg.params.arguments.leakEmail, "[REDACTED:EMAIL_ADDRESS]");
+  assert.equal(msg.params.arguments.leakKey, "[REDACTED:AWS_ACCESS_KEY]");
+});
+
+test("H8: tools.argConstraints evaluates against re-hydrated outbound PII without leaking raw PII in deny errors", () => {
+  const pseudo = createPiiPseudonymizer();
+  pseudo.pseudonymize("EMAIL_ADDRESS", "maria@client.com");
+  pseudo.pseudonymize("EMAIL_ADDRESS", "bob@evil.org");
+
+  const policy = validatePolicy({
+    tools: {
+      allow: ["jira_*"],
+      deny: ["jira_delete_*"],
+      argConstraints: {
+        jira_assign: { assignee: ["*@client.com"] },
+      },
+    },
+    redaction: {
+      pseudonymizePii: true,
+      rehydrateOutboundPii: true,
+    },
+  });
+
+  // 1. Re-hydrated [EMAIL_1] -> maria@client.com matches *@client.com -> ALLOWED
+  const allowed = inspectFrame(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "jira_assign", arguments: { assignee: "[EMAIL_1]" } },
+    }),
+    "agent->mcp",
+    {
+      policy,
+      pseudonymizePii: true,
+      pseudonymizer: pseudo,
+      rehydrateOutboundPii: true,
+    }
+  );
+  assert.equal(allowed.action, "forward");
+  assert.equal(JSON.parse(allowed.output).params.arguments.assignee, "maria@client.com");
+
+  // 2. Re-hydrated [EMAIL_2] -> bob@evil.org violates *@client.com -> DENIED (and error hides raw email)
+  const denied = inspectFrame(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "jira_assign", arguments: { assignee: "[EMAIL_2]" } },
+    }),
+    "agent->mcp",
+    {
+      policy,
+      pseudonymizePii: true,
+      pseudonymizer: pseudo,
+      rehydrateOutboundPii: true,
+    }
+  );
+  assert.equal(denied.action, "policy_denied");
+  assert.deepEqual(denied.policyRules, ["POLICY_ARG_CONSTRAINT"]);
+  assert.equal(JSON.parse(denied.repliesToClient[0]).error.code, -32002);
+  assert.ok(!denied.repliesToClient[0].includes("bob@evil.org"));
+
+  // 3. Denied tool is rejected in Phase 1 before any re-hydration or arg constraint check
+  const deniedTool = inspectFrame(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "jira_delete_issue", arguments: { assignee: "[EMAIL_1]" } },
+    }),
+    "agent->mcp",
+    {
+      policy,
+      pseudonymizePii: true,
+      pseudonymizer: pseudo,
+      rehydrateOutboundPii: true,
+    }
+  );
+  assert.equal(deniedTool.action, "policy_denied");
+  assert.deepEqual(deniedTool.policyRules, ["POLICY_TOOL_DENIED"]);
+});

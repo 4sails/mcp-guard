@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   POLICY_PRESETS,
+  evaluateToolCallPolicy,
   generateStarterPolicy,
   validatePolicy,
 } from "../src/index.mjs";
@@ -63,7 +64,8 @@ test("CLI mcp-guard init and mcp-guard policy test work end-to-end", () => {
     assert.match(initRes.stdout, /Created .*preset: jira/);
 
     const created = JSON.parse(readFileSync(policyPath, "utf8"));
-    assert.deepEqual(created.tools.argConstraints["jira_*"].project_key, ["PROJ"]);
+    assert.deepEqual(created.tools.argConstraints["jira_get_*"].project_key, ["PROJ"]);
+    assert.deepEqual(created.tools.argConstraints["jira_add_*"].project_key, ["PROJ"]);
 
     // 2. init refuses overwrite without --force
     const overwriteBlocked = runCli(["init", policyPath]);
@@ -117,4 +119,42 @@ test("CLI mcp-guard init and mcp-guard policy test work end-to-end", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("M8: starter policy presets allow their own list/search tools without requiring mutating argConstraints", () => {
+  const githubPolicy = validatePolicy(generateStarterPolicy("github"));
+  assert.equal(evaluateToolCallPolicy("github_list_repos", {}, githubPolicy).allowed, true);
+  assert.equal(evaluateToolCallPolicy("github_search_issues", { q: "bug" }, githubPolicy).allowed, true);
+  assert.equal(
+    evaluateToolCallPolicy("github_create_issue", { repo: "your-org/app" }, githubPolicy).allowed,
+    true
+  );
+  assert.equal(
+    evaluateToolCallPolicy("github_create_issue", { repo: "other-org/app" }, githubPolicy).allowed,
+    false
+  );
+
+  const jiraPolicy = validatePolicy(generateStarterPolicy("jira"));
+  assert.equal(evaluateToolCallPolicy("jira_list_projects", {}, jiraPolicy).allowed, true);
+  assert.equal(evaluateToolCallPolicy("jira_search_issues", { jql: "project=PROJ" }, jiraPolicy).allowed, true);
+  assert.equal(
+    evaluateToolCallPolicy("jira_add_comment", { project_key: "PROJ" }, jiraPolicy).allowed,
+    true
+  );
+  assert.equal(
+    evaluateToolCallPolicy("jira_add_comment", { project_key: "OTHER" }, jiraPolicy).allowed,
+    false
+  );
+
+  const slackPolicy = validatePolicy(generateStarterPolicy("slack"));
+  assert.equal(evaluateToolCallPolicy("slack_list_channels", {}, slackPolicy).allowed, true);
+  assert.equal(evaluateToolCallPolicy("slack_search_messages", { query: "deploy" }, slackPolicy).allowed, true);
+  assert.equal(
+    evaluateToolCallPolicy("slack_post_message", { channel_id: "C01EXAMPLE" }, slackPolicy).allowed,
+    true
+  );
+  assert.equal(
+    evaluateToolCallPolicy("slack_post_message", { channel_id: "C99OTHER" }, slackPolicy).allowed,
+    false
+  );
 });
