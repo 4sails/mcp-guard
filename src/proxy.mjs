@@ -9,7 +9,12 @@ import {
   taintUntrustedPayload,
   wrapUntrustedField,
 } from "./injection.mjs";
-import { evaluateToolCallPolicy, getOutboundSecretSkipPaths, matchGlob } from "./policy.mjs";
+import {
+  evaluateToolAccessPolicy,
+  evaluateToolArgConstraints,
+  getOutboundSecretSkipPaths,
+  matchGlob,
+} from "./policy.mjs";
 import {
   resolveInspectOptions,
   createPendingCallTracker,
@@ -334,75 +339,99 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     policy = null,
   } = options;
 
-  // Enforce declarative mcp-guard.json tool/argument policy BEFORE upstream execution
-  if (
+  const isOutboundToolCall =
     direction === "agent->mcp" &&
-    policy &&
-    parsed &&
+    Boolean(policy) &&
+    parsed !== null &&
     typeof parsed === "object" &&
-    parsed.method === "tools/call"
-  ) {
-    const toolName =
-      parsed.params && typeof parsed.params === "object" && typeof parsed.params.name === "string"
-        ? parsed.params.name
-        : "";
-    const toolArgs =
-      parsed.params && typeof parsed.params === "object" && parsed.params.arguments && typeof parsed.params.arguments === "object"
-        ? parsed.params.arguments
-        : {};
-    const decision = evaluateToolCallPolicy(toolName, toolArgs, policy);
-    if (!decision.allowed) {
+    parsed.method === "tools/call";
+
+  const toolName =
+    isOutboundToolCall &&
+    parsed.params &&
+    typeof parsed.params === "object" &&
+    typeof parsed.params.name === "string"
+      ? parsed.params.name
+      : "";
+
+  // Phase 1: Enforce declarative tools.deny / tools.allow BEFORE redaction or PII re-hydration
+  if (isOutboundToolCall) {
+    const accessDecision = evaluateToolAccessPolicy(toolName, policy);
+    if (!accessDecision.allowed) {
       const hasId = parsed.id !== undefined && parsed.id !== null;
       return {
         action: "policy_denied",
         message: null,
         replyToUpstream: null,
         replyToClient: hasId
-          ? buildPolicyDeniedError(parsed.id, toolName || null, decision.ruleId, decision.reason)
+          ? buildPolicyDeniedError(parsed.id, toolName || null, accessDecision.ruleId, accessDecision.reason)
           : null,
         findings: [],
         injectionAlerts: [],
-        policyRules: [decision.ruleId],
+        policyRules: [accessDecision.ruleId],
         taintedPaths: [],
       };
     }
   }
 
-  let working = parsed;
-  let rehydratedCount = 0;
-  if (
+  const willRehydrate =
     direction === "agent->mcp" &&
-    pseudonymizer &&
+    Boolean(pseudonymizer) &&
     typeof pseudonymizer.rehydratePayload === "function" &&
-    shouldRehydrateOutbound(parsed, rehydrateOutboundPii)
-  ) {
-    const rehydrated = pseudonymizer.rehydratePayload(parsed, { skipEnvelope: true });
-    working = rehydrated.payload;
-    rehydratedCount = rehydrated.rehydratedCount;
-  }
+    shouldRehydrateOutbound(parsed, rehydrateOutboundPii);
 
-  const shouldRedactPii =
-    direction === "agent->mcp" ? (rehydratedCount > 0 ? false : redactOutboundPii) : redactPii;
+  const shouldRedactPii = direction === "agent->mcp" ? redactOutboundPii : redactPii;
   const skipPaths =
-    direction === "agent->mcp" &&
-    policy &&
-    parsed &&
-    typeof parsed === "object" &&
-    parsed.method === "tools/call" &&
-    typeof parsed.params?.name === "string"
-      ? getOutboundSecretSkipPaths(parsed.params.name, policy)
+    isOutboundToolCall && toolName.length > 0
+      ? getOutboundSecretSkipPaths(toolName, policy)
       : null;
 
-  const { sanitized, findings } = redactPayload(working, {
+  // Redact BEFORE outbound re-hydration so newly introduced raw PII and secrets are always scrubbed,
+  // while previously issued session tokens (e.g. [EMAIL_1]) pass through untouched for re-hydration.
+  const { sanitized: redactedPayload, findings } = redactPayload(parsed, {
     redactPii: shouldRedactPii,
-    pseudonymizePii,
-    pseudonymizer,
+    pseudonymizePii: willRehydrate ? false : pseudonymizePii,
+    pseudonymizer: willRehydrate ? null : pseudonymizer,
     allowEmailDomains,
     disabledRules,
     customRules,
     allowPatterns,
     skipPaths,
   });
+
+  let sanitized = redactedPayload;
+  if (willRehydrate) {
+    sanitized = pseudonymizer.rehydratePayload(redactedPayload, { skipEnvelope: true }).payload;
+  }
+
+  // Phase 2: Enforce tools.argConstraints against the actual outbound arguments (post re-hydration)
+  if (isOutboundToolCall) {
+    const outboundToolArgs =
+      sanitized &&
+      typeof sanitized === "object" &&
+      sanitized.params &&
+      typeof sanitized.params === "object" &&
+      sanitized.params.arguments &&
+      typeof sanitized.params.arguments === "object"
+        ? sanitized.params.arguments
+        : {};
+    const argDecision = evaluateToolArgConstraints(toolName, outboundToolArgs, policy);
+    if (!argDecision.allowed) {
+      const hasId = parsed.id !== undefined && parsed.id !== null;
+      return {
+        action: "policy_denied",
+        message: null,
+        replyToUpstream: null,
+        replyToClient: hasId
+          ? buildPolicyDeniedError(parsed.id, toolName || null, argDecision.ruleId, argDecision.reason)
+          : null,
+        findings,
+        injectionAlerts: [],
+        policyRules: [argDecision.ruleId],
+        taintedPaths: [],
+      };
+    }
+  }
 
   if (direction === "agent->mcp") {
     return {

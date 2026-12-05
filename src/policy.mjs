@@ -55,7 +55,9 @@ export function generateStarterPolicy(preset = "default", options = {}) {
       allow: ["github_get_*", "github_list_*", "github_search_*", "github_create_issue", "github_add_comment"],
       deny: ["*_delete*", "*_merge_*", "github_push_*"],
       argConstraints: {
-        "github_*": { repo: ["your-org/*"] },
+        "github_get_*": { repo: ["your-org/*"] },
+        "github_create_*": { repo: ["your-org/*"] },
+        "github_add_*": { repo: ["your-org/*"] },
       },
     };
   } else if (name === "jira") {
@@ -63,7 +65,8 @@ export function generateStarterPolicy(preset = "default", options = {}) {
       allow: ["jira_get_*", "jira_search*", "jira_list_*", "jira_add_comment"],
       deny: ["*_delete*", "*_transition*"],
       argConstraints: {
-        "jira_*": { project_key: ["PROJ"] },
+        "jira_get_*": { project_key: ["PROJ"] },
+        "jira_add_*": { project_key: ["PROJ"] },
       },
     };
   } else if (name === "slack") {
@@ -71,7 +74,8 @@ export function generateStarterPolicy(preset = "default", options = {}) {
       allow: ["slack_list_*", "slack_get_*", "slack_search_*", "slack_post_message"],
       deny: ["*_delete*", "slack_admin_*"],
       argConstraints: {
-        "slack_*": { channel_id: ["C01EXAMPLE"] },
+        "slack_get_*": { channel_id: ["C01EXAMPLE"] },
+        "slack_post_message": { channel_id: ["C01EXAMPLE"] },
       },
     };
   } else if (name === "strict") {
@@ -438,13 +442,10 @@ function matchesConstraintValue(actual, allowedList) {
 }
 
 /**
- * Evaluates a `tools/call` invocation against a validated policy.
- * Order of precedence:
- * 1. `tools.deny` globs (explicit deny always wins)
- * 2. `tools.allow` globs (when non-empty, default-deny anything not listed)
- * 3. `tools.argConstraints` for every matching tool glob (fail-closed on missing or mismatched args)
+ * Phase 1 of tool call policy evaluation: checks tool name validity, `tools.deny`,
+ * and `tools.allow` before any redaction or outbound PII re-hydration.
  */
-export function evaluateToolCallPolicy(toolName, toolArgs, policy) {
+export function evaluateToolAccessPolicy(toolName, policy) {
   if (!policy || !policy.tools) {
     return { allowed: true, ruleId: null, reason: null };
   }
@@ -456,7 +457,7 @@ export function evaluateToolCallPolicy(toolName, toolArgs, policy) {
     };
   }
 
-  const { allow = [], deny = [], argConstraints = {} } = policy.tools;
+  const { allow = [], deny = [] } = policy.tools;
 
   for (let i = 0; i < deny.length; i++) {
     if (matchGlob(deny[i], toolName)) {
@@ -475,6 +476,19 @@ export function evaluateToolCallPolicy(toolName, toolArgs, policy) {
       reason: `Tool "${toolName}" is not permitted by tools.allow policy.`,
     };
   }
+
+  return { allowed: true, ruleId: null, reason: null };
+}
+
+/**
+ * Phase 2 of tool call policy evaluation: checks `tools.argConstraints` against
+ * the actual outbound arguments (evaluated after outbound PII re-hydration).
+ */
+export function evaluateToolArgConstraints(toolName, toolArgs, policy) {
+  if (!policy || !policy.tools) {
+    return { allowed: true, ruleId: null, reason: null };
+  }
+  const { argConstraints = {} } = policy.tools;
 
   for (const [toolPattern, constraints] of Object.entries(argConstraints)) {
     if (!matchGlob(toolPattern, toolName)) continue;
@@ -499,6 +513,21 @@ export function evaluateToolCallPolicy(toolName, toolArgs, policy) {
   }
 
   return { allowed: true, ruleId: null, reason: null };
+}
+
+/**
+ * Evaluates a `tools/call` invocation against a validated policy.
+ * Order of precedence:
+ * 1. `tools.deny` globs (explicit deny always wins)
+ * 2. `tools.allow` globs (when non-empty, default-deny anything not listed)
+ * 3. `tools.argConstraints` for every matching tool glob (fail-closed on missing or mismatched args)
+ */
+export function evaluateToolCallPolicy(toolName, toolArgs, policy) {
+  const accessDecision = evaluateToolAccessPolicy(toolName, policy);
+  if (!accessDecision.allowed) {
+    return accessDecision;
+  }
+  return evaluateToolArgConstraints(toolName, toolArgs, policy);
 }
 
 /**
