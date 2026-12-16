@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
+Interactive onboarding, zero-dependency local Web UI, Docker & Homebrew distribution, and structured documentation.
+
+### Added
+- **Interactive onboarding wizard (`mcp-guard setup`, `src/setup.mjs`):** Pure Node.js 3-step setup flow supporting interactive TTYs and piped stdin (detects MCP configs, configures allowlisted company email domains & optional starter `mcp-guard.json`, previews secret-masked diffs, and applies atomically with `.bak` backups).
+- **Zero-dependency local Web Dashboard (`mcp-guard ui`, `src/ui.mjs`):** Self-contained offline HTML/CSS/JS dashboard bound to `127.0.0.1` by default with strict CSP (`default-src 'none'`), `X-Frame-Options: DENY`, and read-only local APIs for Overview & Doctor, Policy Tester, Live Redaction/Injection Playground, and Audit Log visualization.
+- **Docker & Homebrew packaging (`Dockerfile`, `.dockerignore`, `packaging/homebrew/mcp-guard.rb`, `.github/workflows/release.yml`):** Non-root `node:22-alpine` container image with automated GHCR release publishing plus reference Homebrew formula for macOS/Linux.
+- **Structured documentation (`docs/` & `README.md`):** Added `docs/getting-started.md`, `docs/policy-guide.md`, `docs/http-proxy.md`, `docs/ci-scanning.md`, and an architecture diagram in `README.md`.
+
 ## [1.0.1] - 2026-12-05
 
 Onboarding, accessibility, and v1.0.0 security-audit hardening release.

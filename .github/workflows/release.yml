@@ -58,3 +58,28 @@ jobs:
       - name: Publish to npm with Sigstore provenance (OIDC Trusted Publishing)
         if: github.event_name == 'push' || !inputs.dry_run
         run: npm publish --provenance --access public
+
+  docker:
+    name: Build & publish container image (GHCR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [publish]
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push GHCR image
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          IMAGE="ghcr.io/4sails/mcp-guard"
+          docker build -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"

@@ -1,0 +1,10 @@
+.git
+.github
+docs
+packaging
+scripts
+test
+node_modules
+*.log
+*.tgz
+.DS_Store
