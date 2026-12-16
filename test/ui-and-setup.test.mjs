@@ -14,11 +14,28 @@ test("runSetupWizard walks through domain, starter policy, diff preview, and ato
   const dir = mkdtempSync(join(tmpdir(), "mcp-guard-setup-"));
   const home = join(dir, "home");
   const cwd = join(dir, "project");
-  mkdirSync(home, { recursive: true });
+  mkdirSync(join(home, ".cursor"), { recursive: true });
   mkdirSync(join(cwd, ".cursor"), { recursive: true });
 
+  const globalCfgPath = join(home, ".cursor", "mcp.json");
   const cfgPath = join(cwd, ".cursor", "mcp.json");
   const syntheticToken = ["ghp", "SetupWizardHiddenToken12345678901234"].join("_");
+  writeFileSync(
+    globalCfgPath,
+    JSON.stringify(
+      {
+        mcpServers: {
+          filesystem: {
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+          },
+        },
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
   writeFileSync(
     cfgPath,
     JSON.stringify(
@@ -59,16 +76,25 @@ test("runSetupWizard walks through domain, starter policy, diff preview, and ato
 
     assert.deepEqual(res.allowDomains, ["agency.dev"]);
     assert.equal(res.applied, true);
-    assert.equal(res.wrappedFiles.length, 1);
+    assert.equal(res.wrappedFiles.length, 2);
     assert.ok(res.createdPolicyPath && existsSync(res.createdPolicyPath));
     assert.equal(existsSync(`${cfgPath}.bak`), true);
+    assert.equal(existsSync(`${globalCfgPath}.bak`), true);
 
     const policy = JSON.parse(readFileSync(res.createdPolicyPath, "utf8"));
     assert.deepEqual(policy.redaction.allowEmailDomains, ["agency.dev"]);
 
-    const wrapped = JSON.parse(readFileSync(cfgPath, "utf8"));
-    assert.equal(isWrappedServer(wrapped.mcpServers.github), true);
-    assert.equal(wrapped.mcpServers.github.env.GITHUB_TOKEN, syntheticToken);
+    const wrappedProject = JSON.parse(readFileSync(cfgPath, "utf8"));
+    assert.equal(isWrappedServer(wrappedProject.mcpServers.github), true);
+    assert.ok(wrappedProject.mcpServers.github.args.includes("--policy"), "Project config should receive project policy");
+    assert.equal(wrappedProject.mcpServers.github.env.GITHUB_TOKEN, syntheticToken);
+
+    const wrappedGlobal = JSON.parse(readFileSync(globalCfgPath, "utf8"));
+    assert.equal(isWrappedServer(wrappedGlobal.mcpServers.filesystem), true);
+    assert.ok(
+      !wrappedGlobal.mcpServers.filesystem.args.includes("--policy"),
+      "Global MCP config must NEVER receive a project-local restrictive policy"
+    );
     assert.ok(!capturedOut.includes(syntheticToken), "Wizard preview must never echo plaintext env secrets");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -86,6 +112,7 @@ test("startUiServer serves hardened offline dashboard and working local APIs (do
   const handle = await startUiServer({
     host: "127.0.0.1",
     port: 0,
+    auditLog: "/tmp/<script>alert(1)</script>.jsonl",
     homeDir: home,
     cwd,
     platform: "darwin",
@@ -94,15 +121,33 @@ test("startUiServer serves hardened offline dashboard and working local APIs (do
   });
 
   try {
-    // 1. HTML dashboard + strict CSP & security headers
+    // 1. HTML dashboard + genuine zero-'unsafe-inline' CSP & HTML escaping
     const htmlRes = await fetch(`${handle.url}/`);
     assert.equal(htmlRes.status, 200);
     assert.match(htmlRes.headers.get("content-type") || "", /text\/html/);
-    assert.match(htmlRes.headers.get("content-security-policy") || "", /default-src 'none'/);
+    const csp = htmlRes.headers.get("content-security-policy") || "";
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /script-src 'self'/);
+    assert.match(csp, /style-src 'self'/);
+    assert.ok(!csp.includes("unsafe-inline"), "CSP must not use unsafe-inline");
     assert.equal(htmlRes.headers.get("x-frame-options"), "DENY");
     assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
     const htmlBody = await htmlRes.text();
     assert.ok(htmlBody.includes("@4sails/mcp-guard"));
+    assert.ok(!htmlBody.includes("<script>alert(1)</script>"), "auditLog path must be HTML-escaped");
+    assert.ok(htmlBody.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // 1b. External /style.css and /app.js match summarizeAuditLog() schema
+    const cssRes = await fetch(`${handle.url}/style.css`);
+    assert.equal(cssRes.status, 200);
+    const jsRes = await fetch(`${handle.url}/app.js`);
+    assert.equal(jsRes.status, 200);
+    const jsBody = await jsRes.text();
+    assert.ok(jsBody.includes("summary.latencyMs.p50"));
+    assert.ok(jsBody.includes("summary.latencyMs.p95"));
+    assert.ok(jsBody.includes("r.ruleId"));
+    assert.ok(!jsBody.includes("avgLatencyMs"));
+    assert.ok(!jsBody.includes("p95LatencyMs"));
 
     // 2. GET /api/doctor
     const docRes = await fetch(`${handle.url}/api/doctor`);

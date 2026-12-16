@@ -6,8 +6,12 @@
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { redactText } from "./redact.mjs";
 
+const PKG_VERSION = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8")
+).version;
+
 const DEFAULT_WRAPPER_CMD = "npx";
-const DEFAULT_WRAPPER_ARGS = ["-y", "@4sails/mcp-guard"];
+const DEFAULT_WRAPPER_ARGS = ["-y", `@4sails/mcp-guard@${PKG_VERSION}`];
 
 function findServersKey(config) {
   if (!config || typeof config !== "object" || Array.isArray(config)) {

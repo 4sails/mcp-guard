@@ -48,10 +48,11 @@ npx -y @4sails/mcp-guard ui --policy ./mcp-guard.json --audit-log ./mcp-audit.js
 | Method | Command |
 | --- | --- |
 | **Zero-install (`npx`)** | `npx -y @4sails/mcp-guard doctor` |
-| **Global npm CLI** | `npm install -g @4sails/mcp-guard` |
+| **Global npm CLI (zero `npx` cold-start overhead)** | `npm install -g @4sails/mcp-guard` → `mcp-guard wrap --auto --global --apply` |
 | **Node.js / TypeScript SDK** | `npm install @4sails/mcp-guard` |
 | **Docker (remote HTTP/SSE proxy & CI)** | `docker build -t mcp-guard . && docker run --rm mcp-guard demo` |
-| **Homebrew (macOS / Linux)** | See [`packaging/homebrew/README.md`](../packaging/homebrew/README.md) |
+
+> Tip: `mcp-guard wrap` pins `@4sails/mcp-guard@<version>` by default when using `npx`; use `--global` after `npm install -g @4sails/mcp-guard` to avoid `npx` startup latency on every MCP server boot. A reference Homebrew formula lives in [`packaging/homebrew/README.md`](../packaging/homebrew/README.md).
 
 ## 5. Client-Specific Config Paths
 

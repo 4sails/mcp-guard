@@ -58,10 +58,11 @@ npx -y @4sails/mcp-guard demo
 | Use case | Command |
 | --- | --- |
 | **Try or run via `npx` (no install)** | `npx -y @4sails/mcp-guard setup` |
-| **Install CLI globally (npm)** | `npm install -g @4sails/mcp-guard` → then run `mcp-guard doctor` |
+| **Install CLI globally (fastest MCP startup, zero `npx` overhead)** | `npm install -g @4sails/mcp-guard` → then `mcp-guard wrap --auto --global --apply` |
 | **Use as a Node.js / TypeScript SDK** | `npm install @4sails/mcp-guard` |
 | **Docker (remote `http-proxy` / CI)** | `docker build -t mcp-guard . && docker run --rm mcp-guard demo` |
-| **Homebrew (macOS / Linux)** | Reference formula in [`packaging/homebrew/mcp-guard.rb`](./packaging/homebrew/mcp-guard.rb) |
+
+> Packaging note: `mcp-guard wrap` pins `@4sails/mcp-guard@<version>` by default when using `npx`; pass `--global` if you installed `mcp-guard` globally via `npm install -g`. A contributor reference Homebrew formula is also included in [`packaging/homebrew/`](./packaging/homebrew/README.md).
 
 ### Documentation Guides
 

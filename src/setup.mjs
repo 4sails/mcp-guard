@@ -159,27 +159,35 @@ export async function runSetupWizard(options = {}) {
       };
     }
 
-    const proxyFlags = [];
+    const baseProxyFlags = [];
     if (allowDomains.length > 0) {
-      proxyFlags.push("--allow-domain", allowDomains.join(","));
-    }
-    if (createdPolicyPath) {
-      proxyFlags.push("--policy", createdPolicyPath);
+      baseProxyFlags.push("--allow-domain", allowDomains.join(","));
     }
 
-    const transformBase = {
-      proxyFlags,
-      ...(wrapperCommand ? { wrapperCommand } : {}),
-      ...(wrapperArgs ? { wrapperArgs } : {}),
+    const hasGlobalWrappable = wrappableConfigs.some((cfg) => cfg.scope !== "project");
+    if (createdPolicyPath && hasGlobalWrappable) {
+      writeLine(
+        `    Note: project policy ${createdPolicyPath} will only be attached to project-scoped configs (not global client configs).`
+      );
+    }
+
+    const buildTransformOpts = (cfg, apply) => {
+      const proxyFlags = [...baseProxyFlags];
+      if (createdPolicyPath && cfg.scope === "project") {
+        proxyFlags.push("--policy", createdPolicyPath);
+      }
+      return {
+        apply,
+        proxyFlags,
+        ...(wrapperCommand ? { wrapperCommand } : {}),
+        ...(wrapperArgs ? { wrapperArgs } : {}),
+      };
     };
 
     writeLine("");
     writeLine("3/3 Previewing changes (secrets in env are masked):");
     for (const cfg of wrappableConfigs) {
-      const preview = applyMcpConfigTransform(cfg.path, "wrap", {
-        ...transformBase,
-        apply: false,
-      });
+      const preview = applyMcpConfigTransform(cfg.path, "wrap", buildTransformOpts(cfg, false));
       if (preview.diff) {
         output.write(preview.diff);
       }
@@ -192,10 +200,7 @@ export async function runSetupWizard(options = {}) {
 
     if (shouldApply) {
       for (const cfg of wrappableConfigs) {
-        const res = applyMcpConfigTransform(cfg.path, "wrap", {
-          ...transformBase,
-          apply: true,
-        });
+        const res = applyMcpConfigTransform(cfg.path, "wrap", buildTransformOpts(cfg, true));
         if (res.applied) {
           wrappedFiles.push({ path: cfg.path, backupPath: res.backupPath, wrapped: res.wrapped });
           writeLine(`  Updated ${cfg.path} (backup: ${res.backupPath})`);
