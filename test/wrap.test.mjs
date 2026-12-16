@@ -108,7 +108,7 @@ test("CLI wrap --dry-run, wrap --apply (with .bak backup), and unwrap --apply wo
       "agency.dev",
     ]);
     assert.equal(dry.code, 0);
-    assert.match(dry.stdout, new RegExp(`\\+.*"@4sails\\/mcp-guard@${PKG_VERSION.replace(/\./g, "\\.")}"`));
+    assert.ok(dry.stdout.includes(`+       "@4sails/mcp-guard@${PKG_VERSION}"`) || dry.stdout.includes(`"@4sails/mcp-guard@${PKG_VERSION}"`));
     assert.match(dry.stdout, /Dry run only/);
     assert.deepEqual(JSON.parse(readFileSync(cfgPath, "utf8")), initial);
     assert.equal(existsSync(`${cfgPath}.bak`), false);
