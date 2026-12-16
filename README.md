@@ -13,22 +13,38 @@ Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech
 
 ---
 
+## How It Works
+
+```text
+┌──────────────────────────────┐            ┌────────────────────────────────────┐            ┌────────────────────────────┐
+│  AI Client                   │            │  @4sails/mcp-guard (0 deps, <1ms)  │            │  MCP Servers               │
+│  Cursor / Claude Code /      │  outbound  │  1. Enforce mcp-guard.json policy  │  sanitized │  GitHub / Jira / Slack /   │
+│  Claude Desktop / VS Code /  │ ─────────► │  2. Scrub outbound secrets         │ ─────────► │  Linear / Filesystem /     │
+│  Windsurf                    │            │  3. Re-hydrate allowed PII tokens  │            │  Remote HTTP/SSE Gateways  │
+│                              │  inbound   │  4. Scrub/pseudonymize inbound PII │  raw tools │                            │
+│                              │ ◄───────── │  5. Taint/block prompt injections  │ ◄───────── │                            │
+└──────────────────────────────┘            │  6. Append secret-free JSONL audit │            └────────────────────────────┘
+                                            └────────────────────────────────────┘
+```
+
+---
+
 ## 30-Second Quickstart (Node.js 20+)
 
 No install needed — run directly with `npx`:
 
 ```bash
-# 1. Check your environment and see which MCP servers are currently unguarded
-npx -y @4sails/mcp-guard doctor
+# Option A: Interactive 3-step setup wizard (recommended for first-time users)
+npx -y @4sails/mcp-guard setup
 
-# 2. Preview protecting all detected Cursor / Claude / VS Code / Windsurf stdio servers
-npx -y @4sails/mcp-guard wrap --auto --dry-run --allow-domain yourcompany.com
+# Option B: Non-interactive CLI workflow
+npx -y @4sails/mcp-guard doctor                                              # 1. Inspect unguarded servers
+npx -y @4sails/mcp-guard wrap --auto --dry-run --allow-domain yourcompany.com # 2. Preview changes (secrets masked)
+npx -y @4sails/mcp-guard wrap --auto --apply --allow-domain yourcompany.com   # 3. Apply atomically (.bak backup)
+npx -y @4sails/mcp-guard unwrap --auto --apply                                # Undo cleanly anytime
 
-# 3. Apply changes safely (writes atomic updates + .bak backups automatically)
-npx -y @4sails/mcp-guard wrap --auto --apply --allow-domain yourcompany.com
-
-# Need to undo? Revert everything cleanly in one command:
-npx -y @4sails/mcp-guard unwrap --auto --apply
+# Option C: Launch the zero-dependency local Web Dashboard (127.0.0.1 offline)
+npx -y @4sails/mcp-guard ui --port 8788
 ```
 
 Want to see it in action first without touching any config?
@@ -41,9 +57,18 @@ npx -y @4sails/mcp-guard demo
 
 | Use case | Command |
 | --- | --- |
-| **Try or run via `npx` (no install)** | `npx -y @4sails/mcp-guard doctor` |
-| **Install CLI globally** | `npm install -g @4sails/mcp-guard` → then run `mcp-guard doctor` |
+| **Try or run via `npx` (no install)** | `npx -y @4sails/mcp-guard setup` |
+| **Install CLI globally (npm)** | `npm install -g @4sails/mcp-guard` → then run `mcp-guard doctor` |
 | **Use as a Node.js / TypeScript SDK** | `npm install @4sails/mcp-guard` |
+| **Docker (remote `http-proxy` / CI)** | `docker build -t mcp-guard . && docker run --rm mcp-guard demo` |
+| **Homebrew (macOS / Linux)** | Reference formula in [`packaging/homebrew/mcp-guard.rb`](./packaging/homebrew/mcp-guard.rb) |
+
+### Documentation Guides
+
+- **[Getting Started & Client Paths](./docs/getting-started.md)** — `setup`, `doctor`, `wrap --auto`, `ui`, Cursor / Claude / VS Code / Windsurf setup
+- **[Declarative Policy Guide (`mcp-guard.json`)](./docs/policy-guide.md)** — allow/deny globs, `argConstraints`, `customRules`, `rehydrateOutboundPii`, `policy test`
+- **[Remote Streamable HTTP / SSE Proxy Guide](./docs/http-proxy.md)** — OAuth 2.1, per-session PII isolation, SSRF protection, Docker deployment
+- **[CI Scanning & Audit Log Guide](./docs/ci-scanning.md)** — GitHub Actions integration, exit codes, `mcp-guard audit`
 
 ### Manual Setup (If You Prefer Editing `mcp.json` Yourself)
 
@@ -235,13 +260,13 @@ const { sanitized, report } = guardMcpResponse(rawPayload, {
 console.log(report.secretsAndPiiRedacted, report.injectionAlerts, report.taintedPaths);
 ```
 
-### SemVer & Public API Stability (`v1.0.x`)
+### SemVer & Public API Stability (`v1.x`)
 
-As of `v1.0.0`, all 46 exports declared in [`src/index.d.ts`](./src/index.d.ts) and the CLI flags / `mcp-guard.json` schema (`mcp-guard.schema.json`) follow **Semantic Versioning 2.0.0**:
+As of `v1.0.0`, all 48 exports declared in [`src/index.d.ts`](./src/index.d.ts) and the CLI flags / `mcp-guard.json` schema (`mcp-guard.schema.json`) follow **Semantic Versioning 2.0.0**:
 - **Core DLP & Pseudonymization:** `guardMcpResponse`, `redactText`, `redactPayload`, `createPiiPseudonymizer`, `compileSafeRegex`, `hashSecret`, `shannonEntropy`, `isValidLuhn`, `isValidIban`, `SECRET_RULES`, `PII_RULES`, `PII_PSEUDONYM_PREFIX`.
 - **Policy & Citation ACLs:** `validatePolicy`, `loadPolicyFile`, `evaluateToolCallPolicy`, `getOutboundSecretSkipPaths`, `matchGlob`, `generateStarterPolicy`, `POLICY_PRESETS`, `filterFactsForPrincipal`.
 - **Injection Tripwire:** `detectPromptInjection`, `taintUntrustedPayload`, `normalizeForInjectionScan`, `INJECTION_PATTERNS`, `SEVERITY_RANK`.
-- **Transports, Audit, Doctor & Auto-Wrap:** `runStdioProxy`, `startHttpProxy`, `inspectFrame`, `createFrameParser`, `encodeFrame`, `createSseParser`, `encodeSseEvent`, `resolveSpawnSpec`, `DEFAULT_MAX_FRAME_BYTES`, `buildAuditEntry`, `createAuditLogger`, `summarizeAuditLog`, `formatAuditSummary`, `wrapMcpConfig`, `unwrapMcpConfig`, `isWrappedServer`, `formatJsonDiff`, `applyMcpConfigTransform`, `discoverMcpConfigs`, `runDoctor`, `formatDoctorReport`.
+- **Transports, Audit, Onboarding & Local UI:** `runStdioProxy`, `startHttpProxy`, `inspectFrame`, `createFrameParser`, `encodeFrame`, `createSseParser`, `encodeSseEvent`, `resolveSpawnSpec`, `DEFAULT_MAX_FRAME_BYTES`, `buildAuditEntry`, `createAuditLogger`, `summarizeAuditLog`, `formatAuditSummary`, `wrapMcpConfig`, `unwrapMcpConfig`, `isWrappedServer`, `formatJsonDiff`, `applyMcpConfigTransform`, `discoverMcpConfigs`, `runDoctor`, `formatDoctorReport`, `runSetupWizard`, `startUiServer`.
 
 ### Local Development & Verification
 
