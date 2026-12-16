@@ -17,6 +17,8 @@ import {
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,
+  runSetupWizard,
+  startUiServer,
   SEVERITY_RANK,
 } from "../src/index.mjs";
 
@@ -76,9 +78,15 @@ function printHelp() {
   console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
 Quick Start (30 seconds):
+  mcp-guard setup [--local]
+      Interactive 3-step onboarding wizard (detects MCP configs, configures email domain & policy, wraps safely).
+
   mcp-guard doctor [--policy <mcp-guard.json>] [--json]
       Check Node.js, discover Cursor / Claude Desktop / Claude Code / VS Code / Windsurf MCP configs,
       and list unguarded servers + exact next commands.
+
+  mcp-guard ui [--port 8788] [--host 127.0.0.1] [--policy <mcp-guard.json>] [--audit-log <path.jsonl>]
+      Launch the zero-dependency local Web Dashboard (Doctor status, Policy Tester, Live Playground, Audit Log).
 
   mcp-guard wrap --auto [--dry-run | --apply] [--allow-domain agency.dev]
       Auto-discover and protect all stdio MCP servers in one command (dry-run by default; --apply
@@ -134,7 +142,9 @@ Options:
 const STRICT_INT_RE = /^\d+$/;
 
 const KNOWN_COMMANDS = [
+  "setup",
   "doctor",
+  "ui",
   "demo",
   "scan",
   "proxy",
@@ -172,9 +182,17 @@ function suggestCommand(input) {
 }
 
 const COMMAND_FLAGS = {
+  setup: {
+    value: new Set(),
+    bool: new Set(["--local"]),
+  },
   doctor: {
     value: new Set(["--policy"]),
     bool: new Set(["--json"]),
+  },
+  ui: {
+    value: new Set(["--port", "--host", "--policy", "--audit-log"]),
+    bool: new Set(),
   },
   demo: { value: new Set(), bool: new Set() },
   scan: {
@@ -501,6 +519,26 @@ if (!cmd || cmd === "-h" || cmd === "--help") {
 if (cmd === "-v" || cmd === "--version") {
   console.log(`mcp-guard v${VERSION}`);
   process.exit(0);
+}
+
+if (cmd === "setup") {
+  const setupArgs = args.slice(1);
+  validateCommandFlags("setup", setupArgs);
+  const setupOpts = {
+    input: process.stdin,
+    output: process.stdout,
+  };
+  if (setupArgs.includes("--local")) {
+    setupOpts.wrapperCommand = "node";
+    setupOpts.wrapperArgs = [fileURLToPath(import.meta.url)];
+  }
+  try {
+    await runSetupWizard(setupOpts);
+    process.exit(0);
+  } catch (err) {
+    console.error(`Error: setup failed: ${err?.message || err}`);
+    process.exit(2);
+  }
 }
 
 if (cmd === "doctor") {
@@ -928,6 +966,31 @@ if (cmd === "http-proxy") {
     process.on("SIGTERM", shutdown);
   } catch (err) {
     console.error(`Error: failed to start http-proxy: ${err?.message || err}`);
+    process.exit(2);
+  }
+} else if (cmd === "ui") {
+  const uiArgs = args.slice(1);
+  validateCommandFlags("ui", uiArgs);
+  const host = getFlagValue(uiArgs, "--host") || "127.0.0.1";
+  const portRaw = getFlagValue(uiArgs, "--port");
+  const port = portRaw !== null ? parseStrictInt(portRaw, "--port", 0, 65535) : 8788;
+  const policyPath = getFlagValue(uiArgs, "--policy");
+  const auditLog = getFlagValue(uiArgs, "--audit-log");
+  try {
+    const handle = await startUiServer({
+      host,
+      port,
+      policyPath,
+      auditLog,
+      version: VERSION,
+    });
+    const shutdown = () => {
+      handle.close().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  } catch (err) {
+    console.error(`Error: failed to start ui server: ${err?.message || err}`);
     process.exit(2);
   }
 } else if (cmd === "proxy") {
