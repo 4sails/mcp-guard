@@ -682,8 +682,17 @@ export async function startUiServer(options = {}) {
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const status = err?.statusCode || 500;
-      sendJson(res, status, { error: err?.message || "Internal server error" });
+      const status =
+        typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500
+          ? err.statusCode
+          : 500;
+      const clientMessage =
+        status === 413
+          ? `Request body exceeds ${MAX_API_BODY_BYTES} bytes.`
+          : status === 400
+            ? "Invalid JSON request body."
+            : "Internal server error";
+      sendJson(res, status, { error: clientMessage });
     }
   });
 
