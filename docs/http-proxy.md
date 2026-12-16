@@ -18,7 +18,7 @@ Point your MCP client's remote server URL to `http://127.0.0.1:8787/mcp` (the pr
 
 Check liveness anytime:
 ```bash
-curl http://127.0.0.1:8787/health
+curl http://127.0.0.1:8787/_mcp-guard/health
 ```
 
 ## 2. Protocol & Security Features

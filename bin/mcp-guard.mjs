@@ -184,7 +184,7 @@ function suggestCommand(input) {
 const COMMAND_FLAGS = {
   setup: {
     value: new Set(),
-    bool: new Set(["--local"]),
+    bool: new Set(["--local", "--global"]),
   },
   doctor: {
     value: new Set(["--policy"]),
@@ -239,6 +239,7 @@ const COMMAND_FLAGS = {
       "--dry-run",
       "--apply",
       "--local",
+      "--global",
       "--block-injections",
       "--no-taint",
       "--no-pii",
@@ -314,6 +315,7 @@ function validateCommandFlags(cmdName, subArgs) {
 
   const conflicts = [
     ["--apply", "--dry-run"],
+    ["--local", "--global"],
     ["--no-pii", "--pseudonymize-pii"],
     ["--no-pii", "--rehydrate-outbound-pii"],
     ["--taint-untrusted", "--no-taint"],
@@ -531,6 +533,9 @@ if (cmd === "setup") {
   if (setupArgs.includes("--local")) {
     setupOpts.wrapperCommand = "node";
     setupOpts.wrapperArgs = [fileURLToPath(import.meta.url)];
+  } else if (setupArgs.includes("--global")) {
+    setupOpts.wrapperCommand = "mcp-guard";
+    setupOpts.wrapperArgs = [];
   }
   try {
     await runSetupWizard(setupOpts);
@@ -748,6 +753,9 @@ if (cmd === "wrap" || cmd === "unwrap") {
     if (wrapArgs.includes("--local")) {
       transformOpts.wrapperCommand = "node";
       transformOpts.wrapperArgs = [fileURLToPath(import.meta.url)];
+    } else if (wrapArgs.includes("--global")) {
+      transformOpts.wrapperCommand = "mcp-guard";
+      transformOpts.wrapperArgs = [];
     }
   }
 

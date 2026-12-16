@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-16
+
+Public-launch hardening patch addressing all 5 code blockers from the pre-launch audit.
+
+### Security
+- **Enforced genuine zero-`'unsafe-inline'` CSP & HTML escaping in `mcp-guard ui` (`src/ui.mjs`):** Split dashboard CSS/JS into `/style.css` and `/app.js` with `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'`, HTML-escaped all rendered paths/metadata, reflected actual `--host` binding in the header badge (warning on non-loopback), and bounded `GET /api/audit` file reads to the most recent 10 MiB.
+- **Pinned `npx` package version & added `--global` flag in `wrap`/`setup` (`src/wrap.mjs`, `bin/mcp-guard.mjs`):** `wrap` now pins `@4sails/mcp-guard@<version>` by default when writing `npx` entries and supports `--global` to invoke a globally installed `mcp-guard` binary with zero `npx` cold-start overhead.
+
+### Fixed
+- **Fixed `mcp-guard ui` Audit Log tab schema mismatch (`src/ui.mjs`):** Updated frontend rendering to read `summary.latencyMs.p50`, `summary.latencyMs.p95`, `r.ruleId`, and `summary.topTools` instead of undefined properties.
+- **Prevented `mcp-guard setup` from attaching project-local policies to global MCP configs (`src/setup.mjs`):** Project-scoped `mcp-guard.json` files created during `setup` are now attached only to `scope === "project"` configs, never to global Cursor/Claude/Windsurf configs.
+- **Fixed HTTP proxy health endpoint in docs (`docs/http-proxy.md`):** Corrected `/health` to `/_mcp-guard/health` and clarified Homebrew reference formula status in `README.md`.
+
 ## [1.1.0] - 2026-12-16
 
 Interactive onboarding, zero-dependency local Web UI, Docker & Homebrew distribution, and structured documentation.

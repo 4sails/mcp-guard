@@ -9,6 +9,7 @@ import { isWrappedServer, wrapMcpConfig, unwrapMcpConfig } from "../src/index.mj
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = resolve(__dirname, "../bin/mcp-guard.mjs");
+const PKG_VERSION = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf8")).version;
 
 function runCli(args) {
   return new Promise((resolvePromise, reject) => {
@@ -53,7 +54,7 @@ test("wrapMcpConfig and unwrapMcpConfig are idempotent, preserve env/remote serv
   assert.equal(isWrappedServer(w1.config.mcpServers.github), true);
   assert.deepEqual(w1.config.mcpServers.github.args, [
     "-y",
-    "@4sails/mcp-guard",
+    `@4sails/mcp-guard@${PKG_VERSION}`,
     "proxy",
     "--allow-domain",
     "agency.dev",
@@ -107,7 +108,7 @@ test("CLI wrap --dry-run, wrap --apply (with .bak backup), and unwrap --apply wo
       "agency.dev",
     ]);
     assert.equal(dry.code, 0);
-    assert.match(dry.stdout, /\+.*"@4sails\/mcp-guard"/);
+    assert.ok(dry.stdout.includes(`+       "@4sails/mcp-guard@${PKG_VERSION}"`) || dry.stdout.includes(`"@4sails/mcp-guard@${PKG_VERSION}"`));
     assert.match(dry.stdout, /Dry run only/);
     assert.deepEqual(JSON.parse(readFileSync(cfgPath, "utf8")), initial);
     assert.equal(existsSync(`${cfgPath}.bak`), false);
