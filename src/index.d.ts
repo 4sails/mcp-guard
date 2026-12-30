@@ -364,6 +364,16 @@ export interface HttpProxyOptions extends InspectFrameOptions {
   onAuditEntry?: ((entry: AuditEntry) => void) | null;
   stderr?: Writable;
   fetchImpl?: typeof fetch;
+  /**
+   * Extra `Host` names accepted on any port (e.g. a Docker service name). Loopback names are
+   * always accepted; IP literals are accepted when bound to a non-loopback address.
+   */
+  allowedHosts?: string[];
+  /**
+   * Extra exact browser origins accepted (e.g. `https://app.example.com`). The proxy's own
+   * origin and loopback origins are always accepted; requests without `Origin` are accepted.
+   */
+  allowedOrigins?: string[];
 }
 
 export interface HttpProxyHandle {
@@ -683,6 +693,8 @@ export interface UiServerOptions extends DiscoverMcpConfigsOptions {
   auditLog?: string | null;
   version?: string;
   stderr?: Writable;
+  /** Extra `Host` names the dashboard answers to, on any port (default: loopback names only). */
+  allowedHosts?: string[];
 }
 
 export interface UiServerHandle {

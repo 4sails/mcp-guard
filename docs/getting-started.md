@@ -43,6 +43,12 @@ npx -y @4sails/mcp-guard ui --port 8788
 npx -y @4sails/mcp-guard ui --policy ./mcp-guard.json --audit-log ./mcp-audit.jsonl
 ```
 
+The dashboard only answers requests addressed to `127.0.0.1`, `localhost` or `[::1]` on its own
+port, and its API only accepts same-origin calls (or calls with no `Origin`, such as `curl`).
+Other web pages you have open cannot read it, even with DNS rebinding. Anything else gets
+`403`. If you bind it to another address with `--host`, IP addresses are accepted too; add
+host names with `--allow-host mybox.local`.
+
 ## 4. Install Options
 
 | Method | Command |

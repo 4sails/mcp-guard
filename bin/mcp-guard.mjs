@@ -72,6 +72,8 @@ const VALUE_FLAGS = new Set([
   "--host",
   "--server",
   "--preset",
+  "--allow-host",
+  "--allow-origin",
 ]);
 
 function printHelp() {
@@ -86,7 +88,9 @@ Quick Start (30 seconds):
       and list unguarded servers + exact next commands.
 
   mcp-guard ui [--port 8788] [--host 127.0.0.1] [--policy <mcp-guard.json>] [--audit-log <path.jsonl>]
+              [--allow-host name1,name2]
       Launch the zero-dependency local Web Dashboard (Doctor status, Policy Tester, Live Playground, Audit Log).
+      Only answers loopback Host names and same-origin API calls (DNS-rebinding / CSRF defence).
 
   mcp-guard wrap --auto [--dry-run | --apply] [--allow-domain agency.dev]
       Auto-discover and protect all stdio MCP servers in one command (dry-run by default; --apply
@@ -120,7 +124,9 @@ Runtime & CI Commands:
                        [--taint-untrusted | --no-taint] [--block-injections] [--block-min-rules <n>]
                        [--injection-threshold <low|medium|high|critical>] [--no-pii] [--pseudonymize-pii]
                        [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                       [--allow-host name1,name2] [--allow-origin https://app.example.com]
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
+      Refuses foreign Host headers and browser Origins other than its own or loopback (403).
 
   mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
                  [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
@@ -191,7 +197,7 @@ const COMMAND_FLAGS = {
     bool: new Set(["--json"]),
   },
   ui: {
-    value: new Set(["--port", "--host", "--policy", "--audit-log"]),
+    value: new Set(["--port", "--host", "--policy", "--audit-log", "--allow-host"]),
     bool: new Set(),
   },
   demo: { value: new Set(), bool: new Set() },
@@ -221,6 +227,8 @@ const COMMAND_FLAGS = {
       "--audit-log",
       "--injection-threshold",
       "--block-min-rules",
+      "--allow-host",
+      "--allow-origin",
     ]),
     bool: new Set([
       "--taint-untrusted",
@@ -966,6 +974,8 @@ if (cmd === "http-proxy") {
       upstream,
       host,
       port,
+      allowedHosts: parseCommaSeparatedFlags(flags, "--allow-host", { lowerCase: true }) ?? [],
+      allowedOrigins: parseCommaSeparatedFlags(flags, "--allow-origin") ?? [],
     });
     const shutdown = () => {
       handle.close().finally(() => process.exit(0));
@@ -991,6 +1001,7 @@ if (cmd === "http-proxy") {
       policyPath,
       auditLog,
       version: VERSION,
+      allowedHosts: parseCommaSeparatedFlags(uiArgs, "--allow-host", { lowerCase: true }) ?? [],
     });
     const shutdown = () => {
       handle.close().finally(() => process.exit(0));

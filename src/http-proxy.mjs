@@ -2,8 +2,13 @@
  * Zero-dependency Streamable HTTP / SSE MCP transport proxy built with `node:http` and `fetch`.
  * Reuses the exact same bidirectional policy (`mcp-guard.json`), secret/PII redaction,
  * taint/block prompt-injection tripwire, and structured JSONL audit core as `src/proxy.mjs`.
+ *
+ * Every request is checked for an allowed `Host` (DNS-rebinding defence) and, when present, an
+ * allowed `Origin`, as the MCP Streamable HTTP transport requires (`origin-guard.mjs`). Refused
+ * requests get 403 and never reach the upstream.
  */
 import http from "node:http";
+import { createRequestGuard, formatHostForUrl } from "./origin-guard.mjs";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import { inspectFrame, DEFAULT_MAX_FRAME_BYTES } from "./proxy.mjs";
@@ -290,6 +295,16 @@ export async function startHttpProxy(options = {}) {
   const onAuditEntry = options.onAuditEntry ?? null;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
+  let actualPort = port;
+  const guard = createRequestGuard({
+    bindHost: host,
+    getPort: () => actualPort,
+    allowedHosts: options.allowedHosts ?? [],
+    allowedOrigins: options.allowedOrigins ?? [],
+    originMode: "loopback",
+  });
+  const refusedReasons = new Set();
+
   const baseInspectOpts = resolveInspectOptions(options, { pseudonymizer: null });
   const explicitPseudonymizer = options.pseudonymizer ?? null;
 
@@ -463,6 +478,30 @@ export async function startHttpProxy(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     const reqUrl = req.url || "/";
+
+    const refusal = guard.checkHost(req) ?? guard.checkOrigin(req);
+    if (refusal) {
+      if (!refusedReasons.has(refusal)) {
+        // Logged once per reason, without header values (they are attacker-controlled).
+        refusedReasons.add(refusal);
+        logStderr(`refused=${refusal} (use --allow-host / --allow-origin if this client is legitimate; further refusals of this kind are not logged)`);
+      }
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message:
+              refusal === "host_not_allowed"
+                ? "Forbidden: Host not allowed by mcp-guard."
+                : "Forbidden: Origin not allowed by mcp-guard.",
+          },
+        })
+      );
+      return;
+    }
 
     // Built-in readiness endpoint (never exposes query strings or auth headers)
     if (req.method === "GET" && reqUrl === "/_mcp-guard/health") {
@@ -760,8 +799,8 @@ export async function startHttpProxy(options = {}) {
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const url = `http://${host}:${actualPort}`;
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
+  const url = `http://${formatHostForUrl(host)}:${actualPort}`;
   logStderr(`listening=${url} upstream=${upstreamBase.origin}${upstreamBase.pathname}`);
 
   let closePromise = null;
