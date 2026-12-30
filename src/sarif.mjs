@@ -318,8 +318,11 @@ function buildRuleTable(customRules) {
 // skipped without building any path strings. That keeps the scan linear in the input size even
 // for very long keys or huge arrays (building every node's path would be quadratic).
 
-function newTrieNode() {
-  return { next: null, pos: -1 };
+// `depth` is the number of path characters to the node; `segStart` (set by the source scan) is
+// where the last key segment of that path starts, the earliest one if several structures give
+// the same path (so a key-text replacement never starts too late).
+function newTrieNode(depth = 0) {
+  return { next: null, pos: -1, depth, segStart: -1 };
 }
 
 function trieStep(node, str) {
@@ -344,7 +347,7 @@ function buildPathTrie(paths) {
       if (!n.next) n.next = new Map();
       let child = n.next.get(c);
       if (!child) {
-        child = newTrieNode();
+        child = newTrieNode(n.depth + 1);
         n.next.set(c, child);
       }
       n = child;
@@ -463,6 +466,10 @@ function indexJsonPositions(src, root) {
       // Same path rule as the payload walks: root-level keys have no leading dot.
       const seg = frame.node === root ? key : `.${key}`;
       pending = trieStep(frame.node, seg);
+      if (pending) {
+        const segStart = frame.node === root ? 0 : frame.node.depth + 1;
+        if (pending.segStart < 0 || segStart < pending.segStart) pending.segStart = segStart;
+      }
     }
     let j = end;
     while (j < text.length && isJsonWhitespace(text.charCodeAt(j))) j++;
@@ -517,14 +524,15 @@ function truncate(s, max) {
 // phrase used as a key, markdown link syntax that GitHub renders in message.text, bidi overrides
 // that reorder what a reviewer sees. Every path written to SARIF goes through renderPath().
 
-// Tokens the redactor writes into paths in place of a key (redacted keys, PII pseudonyms) and
-// array indices. They keep their brackets only where the path cannot be traced in the source;
-// a source key spelled like one ("[REDACTED:X]", "[KEY:X]") is key text and is neutralised.
-const PATH_TOKEN_RE = /\[\d+\]|\[REDACTED:[A-Z0-9_]+\]|\[[A-Z]+_\d+\]/g;
 // Characters that hide or reorder text: controls (Cc), format characters (Cf: bidi controls and
 // isolates, zero-width, soft hyphen, BOM, tags, U+FFF9…), every default-ignorable code point
 // (variation selectors, fillers such as U+3164), line/paragraph separators, lone surrogates.
 const UNSAFE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Cs}]/gu;
+// A redactor placeholder at the end of a key finding's path: "[REDACTED:X]", "[EMAIL_1]",
+// optionally with the "#2" the redactor adds when two keys redact the same way.
+const PLACEHOLDER_END_RE = /\[(?:REDACTED:[A-Z0-9_]+|[A-Z]+_\d+)\](?:#\d+)?$/;
+const INDEX_TOKEN_RE = /\[\d+\]/g;
+const PATH_OMITTED = "[PATH OMITTED]";
 
 /** Key text made safe to show: no brackets, no `<` (so it cannot fake a `<U+XXXX>`), no hidden characters. */
 function neutraliseText(text) {
@@ -535,178 +543,117 @@ function neutraliseText(text) {
     .replace(UNSAFE_CHAR_RE, (ch) => `<U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-/** Untraceable path text: redactor tokens and indices keep their brackets, the rest is neutralised. */
-function neutraliseOpaque(text) {
+/** Path text outside placeholders: array indices `[n]` stay, everything else is neutralised. */
+function renderRaw(text) {
   let out = "";
   let last = 0;
-  PATH_TOKEN_RE.lastIndex = 0;
+  INDEX_TOKEN_RE.lastIndex = 0;
   let m;
-  while ((m = PATH_TOKEN_RE.exec(text)) !== null) {
+  while ((m = INDEX_TOKEN_RE.exec(text)) !== null) {
     out += neutraliseText(text.slice(last, m.index)) + m[0];
     last = m.index + m[0].length;
   }
   return out + neutraliseText(text.slice(last));
 }
 
-// Key candidates tried per path segment: keys may contain "." and "[", so a segment ends at one
-// of the next boundaries; past this many, the rest of the path is treated as untraceable.
-const MAX_SEGMENT_CANDIDATES = 32;
-// Boundaries checked for injection-key rewrites in an untraceable remainder.
-const MAX_OPAQUE_BOUNDARIES = 64;
-
 /**
- * Splits `path` into the segments of the parsed document `root`: `{ s, e, kind }` with kind
- * "key" (an actual key, from `s` to `e`) or "index" (`[n]`), plus `rest`, where an untraceable
- * remainder starts (a redacted key, or no source). Keys are looked up directly (longest match
- * among the next boundaries), never by listing an object's keys, so the cost per path is
- * linear in its length.
+ * Per-document path context, built once:
+ * - `rewrites`: path of every key that matched a prompt-injection rule -> where its own segment
+ *   starts (from the source scan; -1 when it cannot be traced, so everything up to it is
+ *   replaced) and the rule;
+ * - `keeps`: path of every key the redactor replaced -> where its placeholder starts (only these
+ *   placeholders keep their brackets; key text spelled like one is neutralised);
+ * - the distinct lengths of both, ascending, so a path is checked against every entry by exact
+ *   prefix without a cap and without comparing it to each entry;
+ * - a work budget; past it, paths fail closed.
  */
-function resolveSegments(root, path, budget) {
-  const segs = [];
-  if (root === undefined) return { segs, rest: 0, exhausted: false };
-  let node = root;
-  let pos = 0;
-  const len = path.length;
-  while (pos < len) {
-    if (Array.isArray(node)) {
-      const m = /^\[(\d+)\]/.exec(path.slice(pos, pos + 24));
-      if (!m) break;
-      segs.push({ s: pos, e: pos + m[0].length, kind: "index" });
-      node = node[Number(m[1])];
-      pos += m[0].length;
-      continue;
-    }
-    if (!node || typeof node !== "object") break;
-    const from = pos === 0 ? 0 : path[pos] === "." ? pos + 1 : -1;
-    if (from < 0) break;
-    const candidates = [];
-    let q = from;
-    for (; q <= len && candidates.length < MAX_SEGMENT_CANDIDATES; q++) {
-      const c = path[q];
-      if (q === len || c === "." || c === "[") candidates.push(q);
-    }
-    budget.remaining -= q - from;
-    let end = -1;
-    for (let k = candidates.length - 1; k >= 0; k--) {
-      budget.remaining -= candidates[k] - from;
-      if (Object.prototype.hasOwnProperty.call(node, path.slice(from, candidates[k]))) {
-        end = candidates[k];
-        break;
-      }
-    }
-    if (budget.remaining < 0) return { segs, rest: pos, exhausted: true };
-    if (end < 0) break;
-    segs.push({ s: from, e: end, kind: "key" });
-    node = node[path.slice(from, end)];
-    pos = end;
-  }
-  return { segs, rest: pos, exhausted: false };
-}
-
-/**
- * Context for one scanned document: the parsed source, and for every key that matched a
- * prompt-injection rule its path and where its own segment starts (-1: untraceable, so the
- * whole path up to it is replaced). Built once per document; lookups are by exact path.
- */
-function pathContext(alerts, source, needSource) {
-  let root;
-  if (needSource && typeof source === "string") {
-    try {
-      root = JSON.parse(source);
-    } catch {
-      root = undefined;
-    }
-  }
-  // Work budget for resolving and rendering this document's paths: keys can be long and paths
-  // deep, so many findings under a deep long-key structure would otherwise cost
-  // findings x path length. Past it, paths fail closed (see renderPath).
-  const budget = { remaining: 4 * (typeof source === "string" ? source.length : 0) + 1_000_000 };
+function pathContext(report, trie, source) {
   const rewrites = new Map();
-  for (const a of alerts) {
+  for (const a of report.injectionAlerts ?? []) {
     if (!a.inKey || typeof a.path !== "string" || !a.path || rewrites.has(a.path)) continue;
-    const { segs, rest } = resolveSegments(root, a.path, budget);
-    const last = segs[segs.length - 1];
-    const start = rest === a.path.length && last && last.kind === "key" && last.e === a.path.length ? last.s : -1;
+    const node = trie ? trieStep(trie, a.path) : null;
+    const start = node && node.pos >= 0 && node.segStart >= 0 ? node.segStart : -1;
     rewrites.set(a.path, { start, rule: a.ruleId });
   }
-  const lengths = new Set([...rewrites.keys()].map((k) => k.length));
-  return { root, rewrites, lengths, budget };
+  const keeps = new Map();
+  for (const f of report.findings ?? []) {
+    if (!f.inKey || typeof f.path !== "string" || keeps.has(f.path)) continue;
+    const m = PLACEHOLDER_END_RE.exec(f.path);
+    if (m) keeps.set(f.path, { start: m.index, end: m.index + m[0].indexOf("]") + 1 });
+  }
+  const sorted = (map) => [...new Set([...map.keys()].map((k) => k.length))].sort((x, y) => x - y);
+  return {
+    rewrites,
+    keeps,
+    rewriteLengths: sorted(rewrites),
+    keepLengths: sorted(keeps),
+    // Keys can be long and paths deep; this bounds the prefix lookups for the whole document.
+    budget: { remaining: 4 * (typeof source === "string" ? source.length : 0) + 1_000_000 },
+  };
 }
 
-const PATH_OMITTED = "[PATH OMITTED]";
-
 /**
- * The JSON path as shown in SARIF: injection keys become `[KEY:<RULE>]` (also below them), source
- * keys are neutralised (no link syntax, no `<`, no hidden characters, no placeholder look-alikes),
- * redactor tokens in untraceable parts keep their brackets.
+ * The JSON path as shown in SARIF. Every key that matched a prompt-injection rule becomes
+ * `[KEY:<RULE>]` (an exact prefix match against every such key's path, at any depth, also below
+ * it); redactor placeholders keep their brackets; all other key text is neutralised (no link
+ * syntax, no `<`, no hidden characters, no placeholder look-alikes). Past the work budget the
+ * path fails closed.
  */
 function renderPath(path, ctx) {
   if (!path) return "";
-  // Fail closed once the work budget is spent: with injection keys in the document the path
-  // could hide one, so it is omitted; otherwise every bracket and hidden character is neutralised.
+  const len = path.length;
   const omitted = () =>
     ctx.rewrites.size > 0 ? PATH_OMITTED : neutraliseText(truncate(path, MAX_LOGICAL_PATH_CHARS));
-  ctx.budget.remaining -= Math.min(path.length, 4 * MAX_LOGICAL_PATH_CHARS);
+  ctx.budget.remaining -= Math.min(len, 4 * MAX_LOGICAL_PATH_CHARS);
   if (ctx.budget.remaining < 0) return omitted();
-  const { segs, rest, exhausted } = resolveSegments(ctx.root, path, ctx.budget);
-  if (exhausted) return omitted();
-  // Runs covering the whole path, each rendered by its kind.
-  const runs = [];
-  let at = 0;
-  for (const g of segs) {
-    if (g.s > at) runs.push({ s: at, e: g.s, kind: "sep" }); // the "." before a key
-    runs.push(g);
-    at = g.e;
-  }
-  if (rest < path.length) runs.push({ s: rest, e: path.length, kind: "opaque" });
 
-  // Injection-key rewrites at segment ends (and at boundaries of an untraceable remainder).
-  const intervals = [];
-  if (ctx.rewrites.size > 0) {
-    const ends = segs.filter((g) => g.kind === "key").map((g) => g.e);
-    let found = 0;
-    for (let q = rest + 1; q <= path.length && found < MAX_OPAQUE_BOUNDARIES; q++) {
-      if (q === path.length || path[q] === "." || path[q] === "[") {
-        ends.push(q);
-        found++;
-      }
+  // Prefixes of `path` that end where a key ends (at ".", "[" or the end) and have one of the
+  // given lengths.
+  const prefixHits = (lengths, map) => {
+    const hits = [];
+    for (const l of lengths) {
+      if (l > len) break;
+      ctx.budget.remaining -= 1;
+      if (l < len && path[l] !== "." && path[l] !== "[") continue;
+      ctx.budget.remaining -= l;
+      if (ctx.budget.remaining < 0) return null;
+      const v = map.get(path.slice(0, l));
+      if (v) hits.push({ l, v });
     }
-    for (const b of ends) {
-      if (!ctx.lengths.has(b)) continue;
-      ctx.budget.remaining -= b;
-      if (ctx.budget.remaining < 0) return omitted();
-      const r = ctx.rewrites.get(path.slice(0, b));
-      if (!r) continue;
-      const iv = { s: r.start < 0 ? 0 : r.start, e: b, rule: r.rule };
-      while (intervals.length > 0 && iv.s < intervals[intervals.length - 1].e) {
-        iv.s = Math.min(iv.s, intervals.pop().s); // an untraceable rewrite swallows earlier ones
-      }
-      intervals.push(iv);
-    }
-  }
-
-  // Only the first MAX_LOGICAL_PATH_CHARS of the result are ever written out.
-  const limit = MAX_LOGICAL_PATH_CHARS + 1;
-  const renderRange = (x, y) => {
-    let out = "";
-    for (const r of runs) {
-      if (out.length > limit) break;
-      const a = Math.max(x, r.s);
-      const b = Math.min(y, r.e);
-      if (b <= a) continue;
-      const text = path.slice(a, Math.min(b, a + limit));
-      out += r.kind === "key" ? neutraliseText(text) : r.kind === "opaque" ? neutraliseOpaque(text) : text;
-    }
-    return out;
+    return hits;
   };
+
+  const rewriteHits = prefixHits(ctx.rewriteLengths, ctx.rewrites);
+  if (rewriteHits === null) return omitted();
+  const intervals = []; // ascending by end; an untraceable rewrite swallows earlier ones
+  for (const { l, v } of rewriteHits) {
+    const iv = { s: v.start < 0 ? 0 : v.start, e: l, rule: v.rule };
+    while (intervals.length > 0 && iv.s < intervals[intervals.length - 1].e) {
+      iv.s = Math.min(iv.s, intervals.pop().s);
+    }
+    intervals.push(iv);
+  }
+  const keepHits = prefixHits(ctx.keepLengths, ctx.keeps);
+  if (keepHits === null) return omitted();
+  const keeps = keepHits
+    .map(({ v }) => v)
+    .filter((k) => !intervals.some((iv) => k.start < iv.e && iv.s < k.end));
+
+  // Spans in path order: placeholders replace, keeps stay verbatim, the rest is neutralised.
+  const spans = [
+    ...intervals.map((iv) => ({ s: iv.s, e: iv.e, text: `[KEY:${iv.rule}]` })),
+    ...keeps.map((k) => ({ s: k.start, e: k.end, text: path.slice(k.start, k.end) })),
+  ].sort((a, b) => a.s - b.s);
+  const limit = MAX_LOGICAL_PATH_CHARS + 1; // only this much is ever written out
   let out = "";
   let pos = 0;
-  for (const iv of intervals) {
+  for (const sp of spans) {
     if (out.length > limit) break;
-    out += renderRange(pos, iv.s) + `[KEY:${iv.rule}]`;
-    pos = iv.e;
+    if (sp.s < pos) continue;
+    out += renderRaw(path.slice(pos, Math.min(sp.s, pos + limit))) + sp.text;
+    pos = sp.e;
   }
-  if (out.length <= limit) out += renderRange(pos, path.length);
+  if (out.length <= limit && pos < len) out += renderRaw(path.slice(pos, Math.min(len, pos + limit)));
   // `[text](target)` is a link in GitHub's rendering of message text; our own tokens end in `]`.
   return out.replace(/\]\(/g, "] (");
 }
@@ -770,16 +717,20 @@ export function buildSarifLog(scans = [], options = {}) {
     }
     if (items.length === 0) continue;
 
-    const ctx = pathContext(report.injectionAlerts ?? [], source, items.some((it) => it.path));
-    for (const it of items) it.shownPath = renderPath(it.path, ctx);
-
     let trie = null;
     let starts = null;
     if (source !== null) {
-      trie = buildPathTrie(new Set(items.map((it) => it.path)));
+      // Injection-key paths first, so the trie's size caps never cost them their segment start.
+      const ordered = new Set([
+        ...items.filter((it) => it.inKey && it.kind === "prompt-injection").map((it) => it.path),
+        ...items.map((it) => it.path),
+      ]);
+      trie = buildPathTrie(ordered);
       indexJsonPositions(source, trie);
       starts = lineStarts(source);
     }
+    const ctx = pathContext(report, trie, source);
+    for (const it of items) it.shownPath = renderPath(it.path, ctx);
 
     for (const it of items) {
       const ruleId = typeof it.ruleId === "string" && it.ruleId ? it.ruleId : "UNKNOWN_RULE";
@@ -824,6 +775,11 @@ export function buildSarifLog(scans = [], options = {}) {
       // Identity of a finding: rule, file, record and JSON path, plus an ordinal for repeats of
       // the same rule on the same path. Never the value or its hash.
       const idParts = [FINGERPRINT_KEY, ruleId, uri, String(startLine), shown, it.inKey ? "k" : "v"];
+      // An omitted path says nothing about where the finding is: use its position instead, so
+      // the ordinal (and the fingerprint) does not depend on other omitted results.
+      if (shown === PATH_OMITTED && physicalLocation.region) {
+        idParts.push(`${physicalLocation.region.startLine}:${physicalLocation.region.startColumn ?? 0}`);
+      }
       const idKey = idParts.join("\u0000");
       const ordinal = (ordinals.get(idKey) ?? 0) + 1;
       ordinals.set(idKey, ordinal);

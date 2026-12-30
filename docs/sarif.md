@@ -45,16 +45,16 @@ SARIF files are uploaded to third-party services and are often readable by every
 
 ### Object keys in JSON paths
 
-Paths are built from object keys, and keys are text from the scanned data, so they are cleaned before they reach `message.text`, `logicalLocations`, `properties.jsonPath` or the fingerprints. Each path is traced segment by segment in the parsed source:
+Paths are built from object keys, and keys are text from the scanned data, so they are cleaned before they reach `message.text`, `logicalLocations`, `properties.jsonPath` or the fingerprints:
 
-- A key that matched a prompt-injection rule is replaced with `[KEY:<RULE>]`, in that alert's path and in the path of every finding below it. If the key cannot be traced in the source (no source text, or a secret in the same key was redacted first), the whole path up to it becomes `[KEY:<RULE>]`.
-- Keys that hold a secret (or PII, unless `--no-pii`) are already `[REDACTED:<RULE>]` or a pseudonym. Those placeholders keep their brackets.
+- A key that matched a prompt-injection rule is replaced with `[KEY:<RULE>]`, in that alert's path and in the path of every finding below it. Every path is compared with every such key's path by exact prefix, at any depth and however many `.` or `[` the keys contain. Where the key's own segment starts comes from the same linear scan of the source that gives line and column. If it cannot be traced (no source text, a secret in the same key was redacted first, or the path is longer than the scan indexes), the whole path up to it becomes `[KEY:<RULE>]`.
+- Keys that hold a secret (or PII, unless `--no-pii`) are already `[REDACTED:<RULE>]` or a pseudonym. Those placeholders keep their brackets, and only where the report has that key finding at exactly that path.
 - Every source key is neutralised:
   - `[`, `]` and `<` become `［`, `］` and `＜`, so key text cannot form a link, cannot be read as one of mcp-guard's placeholders (a key literally named `[KEY:…]` or `[REDACTED:…]`), and cannot fake an escaped character;
   - control and format characters (bidi embeddings, overrides and isolates, zero-width characters, soft hyphen, BOM, Unicode tags, U+FFF9…), every default-ignorable code point (variation selectors, fillers such as U+3164), line and paragraph separators, and lone surrogates are written as `<U+XXXX>`.
   - `](` never appears. Array indices (`[0]`) keep their brackets.
-- **Bounded work, fail closed.** Tracing costs at most about four times the source size plus one million characters per document; very deep structures with long keys can exceed that. Past the budget, a path in a document that has injection keys is written as `[PATH OMITTED]`, and any other path is fully neutralised (all brackets full-width) and truncated.
-- **Flat keys containing `.` are ambiguous.** `{"a.b": {…}}` and `{"a": {"b": …}}` give the same path. Where both exist, the placeholder may start at a different `.` than the key it replaces, so some attacker-written text from the ambiguous flat key can stay in the path. That text did not match a rule on its own.
+- **Bounded work, fail closed.** The prefix checks cost at most about four times the source size plus one million characters per document; very deep structures with long keys, or very many injection keys of different lengths, can exceed that. Past the budget, a path in a document that has injection keys is written as `[PATH OMITTED]`, and any other path is fully neutralised (all brackets full-width) and truncated. Results with an omitted path are fingerprinted by their line and column, so they don't shift between runs.
+- **Flat keys containing `.` are ambiguous.** `{"a.b": {…}}` and `{"a": {"b": …}}` give the same path. Where both exist, the placeholder starts at the earliest possible key start, so it replaces more, never less.
 
 ### GitHub limits
 
