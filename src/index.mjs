@@ -136,6 +136,7 @@ export function guardMcpResponse(payload, options = {}) {
     allowPatterns = null,
     injectionThreshold = "medium",
     taintUntrusted = false,
+    detectObfuscation = true,
   } = options;
 
   let working = payload;
@@ -184,6 +185,7 @@ export function guardMcpResponse(payload, options = {}) {
     disabledRules,
     customRules,
     allowPatterns,
+    detectObfuscation,
   });
 
   let sanitized = redacted;

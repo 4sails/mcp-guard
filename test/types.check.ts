@@ -73,7 +73,10 @@ const textRes = redactText("hello", {
   pseudonymizer: pseudo,
   allowEmailDomains: ["agency.dev"],
   detectHighEntropy: true,
+  detectObfuscation: true,
 });
+const obfuscationKind: string | undefined = textRes.findings[0]?.obfuscation;
+const splitPaths: string[] | undefined = textRes.findings[0]?.relatedPaths;
 const payloadRes = redactPayload({ ok: true }, { skipEnvelope: true });
 
 const aclRes = filterFactsForPrincipal(
@@ -208,4 +211,6 @@ void [
   INJECTION_PATTERNS,
   SEVERITY_RANK,
   runStdioProxy,
+  obfuscationKind,
+  splitPaths,
 ];

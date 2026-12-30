@@ -645,6 +645,8 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
   } = options;
   const rewriteOutboundSecrets =
     options.rewriteOutboundSecrets ?? policy?.redaction?.rewriteOutboundSecrets ?? false;
+  const detectObfuscation =
+    options.detectObfuscation ?? policy?.redaction?.detectObfuscation ?? true;
 
   const isOutboundToolCall =
     direction === "agent->mcp" &&
@@ -707,6 +709,7 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
         ? [...(allowPatterns ?? []), ...DOCUMENTATION_EXAMPLE_PATTERNS]
         : allowPatterns,
     skipPaths,
+    detectObfuscation,
   });
 
   // Phase 1b: an outbound tool call carrying a secret is blocked, not silently rewritten.
@@ -966,6 +969,8 @@ function inspectFrameUnchecked(raw, direction, options = {}) {
       disabledRules,
       customRules,
       allowPatterns,
+      detectObfuscation:
+        options.detectObfuscation ?? options.policy?.redaction?.detectObfuscation ?? true,
     });
     const injectionAlerts =
       direction === "mcp->agent"

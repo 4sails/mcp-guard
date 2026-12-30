@@ -81,9 +81,12 @@ export function resolveInspectOptions(options = {}, overrides = {}) {
     options.injectionThreshold ?? policy?.injection?.threshold ?? "medium";
   const rewriteOutboundSecrets =
     options.rewriteOutboundSecrets ?? policy?.redaction?.rewriteOutboundSecrets ?? false;
+  const detectObfuscation =
+    options.detectObfuscation ?? policy?.redaction?.detectObfuscation ?? true;
 
   return {
     rewriteOutboundSecrets,
+    detectObfuscation,
     redactPii,
     redactOutboundPii,
     pseudonymizePii,

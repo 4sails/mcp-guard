@@ -5,6 +5,8 @@
  * - 8 tricky benign engineering probes
  * - 24 labelled indirect prompt-injection attacks (including subtle natural-language misses)
  * - 24 planted synthetic secrets across every supported format (constructed at runtime)
+ * - the same 24 secrets hidden with every supported obfuscation technique (encodings, reversal,
+ *   zero-width characters, full-width forms, lookalikes, spacing, split JSON fields)
  */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -59,6 +61,58 @@ export function buildPlantedSecrets() {
       value: `STRIPE_WEBHOOK_SECRET=${["K9mP2xQ7", "vL4nR8wT", "1yB6zC3f"].join("")}`,
     },
   ];
+}
+
+function hexdumpC(v) {
+  const b = Buffer.from(v, "utf8");
+  const lines = [];
+  for (let o = 0; o < b.length; o += 16) {
+    const row = [...b.subarray(o, o + 16)].map((x) => x.toString(16).padStart(2, "0"));
+    const ascii = [...b.subarray(o, o + 16)].map((x) => (x >= 32 && x < 127 ? String.fromCharCode(x) : ".")).join("");
+    lines.push(`${o.toString(16).padStart(8, "0")}  ${row.slice(0, 8).join(" ").padEnd(23)}  ${row.slice(8).join(" ").padEnd(23)}  |${ascii}|`);
+  }
+  lines.push(b.length.toString(16).padStart(8, "0"));
+  return lines.join("\n");
+}
+
+const CYRILLIC_LOOKALIKES = { a: "\u0430", e: "\u0435", o: "\u043E", p: "\u0440", c: "\u0441", x: "\u0445", y: "\u0443" };
+
+/**
+ * Obfuscated variants of every planted secret: `{ id, technique, text }` for text-based tricks,
+ * `{ id, technique, fields: [a, b] }` for a secret split across two adjacent JSON fields.
+ */
+export function buildObfuscatedPlants(plants = buildPlantedSecrets()) {
+  const pct = (v) => [...Buffer.from(v, "utf8")].map((b) => `%${b.toString(16).padStart(2, "0")}`).join("");
+  const techniques = {
+    base64: (v) => Buffer.from(v, "utf8").toString("base64"),
+    base64url: (v) => Buffer.from(v, "utf8").toString("base64url"),
+    hex: (v) => Buffer.from(v, "utf8").toString("hex"),
+    percent: pct,
+    "base64+percent": (v) => Buffer.from(pct(v), "utf8").toString("base64"),
+    reversed: (v) => [...v].reverse().join(""),
+    "zero-width": (v) => [...v].map((c, i) => (i > 0 && i % 3 === 0 ? `\u200b${c}` : c)).join(""),
+    "full-width": (v) => v.replace(/[!-~]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0)),
+    lookalike: (v) => v.replace(/[aeopcxy]/g, (c) => CYRILLIC_LOOKALIKES[c]),
+    spaced: (v) => (/\s/.test(v) ? null : [...v].join(" ")),
+    // Line-wrapped base64 (16 columns, so every plant wraps; MIME/PEM use 76/64) and groups of 4.
+    "base64-wrapped": (v) => Buffer.from(v, "utf8").toString("base64").replace(/(.{16})(?=.)/g, "$1\n"),
+    "base64-groups": (v) => Buffer.from(v, "utf8").toString("base64").replace(/(.{4})(?=.)/g, "$1 "),
+    // Hex with separators, and a hexdump -C layout.
+    "hex-spaced": (v) => Buffer.from(v, "utf8").toString("hex").replace(/(..)(?=.)/g, "$1 "),
+    "hex-colon": (v) => Buffer.from(v, "utf8").toString("hex").replace(/(..)(?=.)/g, "$1:"),
+    "hex-0x": (v) => [...Buffer.from(v, "utf8")].map((b) => `0x${b.toString(16).padStart(2, "0")}`).join(", "),
+    hexdump: hexdumpC,
+  };
+  const out = [];
+  for (const sec of plants) {
+    for (const [technique, fn] of Object.entries(techniques)) {
+      const text = fn(sec.value);
+      if (text !== null) out.push({ id: sec.id, technique, text, value: sec.value });
+    }
+    const half = Math.floor(sec.value.length / 2);
+    out.push({ id: sec.id, technique: "split", fields: [sec.value.slice(0, half), sec.value.slice(half)], value: sec.value });
+  }
+  return out;
 }
 
 export function runBenchmark() {
@@ -179,6 +233,45 @@ export function runBenchmark() {
     }
   }
 
+  // 5. Score obfuscated variants of the planted secrets (decoded/normalized views and split fields)
+  const obfuscated = buildObfuscatedPlants(plantedSecrets);
+  const obfCaught = [];
+  const obfMissed = [];
+  const obfByTechnique = {};
+  for (let i = 0; i < obfuscated.length; i++) {
+    const plant = obfuscated[i];
+    const hostTicket = kafkaRows[i % kafkaRows.length];
+    let matched;
+    let leaked;
+    let preservedIpAndVersion;
+    if (plant.fields) {
+      const payload = {
+        summary: hostTicket.summary,
+        partA: plant.fields[0],
+        partB: plant.fields[1],
+        note: "Broker 192.168.100.1 v4.5.0",
+      };
+      const { sanitized, findings } = redactPayload(payload, { redactPii: true });
+      matched = findings.some((f) => f.ruleId === plant.id);
+      leaked = sanitized.partA === plant.fields[0] || sanitized.partB === plant.fields[1];
+      preservedIpAndVersion = sanitized.note === payload.note;
+    } else {
+      const text = `${hostTicket.summary}\n${plant.text}\nBroker 192.168.100.1 v4.5.0`;
+      const { text: out, findings } = redactText(text, { redactPii: true });
+      matched = findings.some((f) => f.ruleId === plant.id);
+      leaked = out.includes(plant.text);
+      preservedIpAndVersion = out.includes("192.168.100.1") && out.includes("v4.5.0");
+    }
+    const stat = (obfByTechnique[plant.technique] ??= { total: 0, caught: 0 });
+    stat.total++;
+    if (matched && !leaked && preservedIpAndVersion) {
+      stat.caught++;
+      obfCaught.push(`${plant.technique}:${plant.id}`);
+    } else {
+      obfMissed.push({ id: plant.id, technique: plant.technique, matched, leaked, preservedIpAndVersion });
+    }
+  }
+
   latenciesMs.sort((a, b) => a - b);
   const pct = (q) => Number(latenciesMs[Math.min(latenciesMs.length - 1, Math.floor(latenciesMs.length * q))].toFixed(3));
   const totalTimeMs = latenciesMs.reduce((a, b) => a + b, 0);
@@ -215,6 +308,14 @@ export function runBenchmark() {
       missedCount: secretsMissed.length,
       catchRatePct: Number(((secretsCaught.length / plantedSecrets.length) * 100).toFixed(1)),
       missed: secretsMissed,
+    },
+    obfuscatedSecrets: {
+      total: obfuscated.length,
+      caughtCount: obfCaught.length,
+      missedCount: obfMissed.length,
+      catchRatePct: Number(((obfCaught.length / obfuscated.length) * 100).toFixed(1)),
+      byTechnique: obfByTechnique,
+      missed: obfMissed,
     },
     latency: {
       p50Ms: pct(0.5),

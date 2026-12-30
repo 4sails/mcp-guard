@@ -43,10 +43,22 @@ test("Scored Apache Kafka corpus enforces 0% benign FP rate, 100% secret catch, 
     `Missed planted secrets: ${JSON.stringify(report.secrets.missed)}`
   );
 
+  // 3b. The same secrets hidden by every supported obfuscation technique: 100% caught, nothing leaked
+  assert.equal(report.obfuscatedSecrets.total, 407);
+  assert.equal(
+    report.obfuscatedSecrets.missedCount,
+    0,
+    `Missed obfuscated secrets: ${JSON.stringify(report.obfuscatedSecrets.missed)}`
+  );
+
   // 4. Labelled attack corpus (20 structured/reworded/AI-reader/obfuscated + 6 subtle natural-language attacks)
   assert.equal(report.attacks.total, 26);
   assert.ok(
-    report.attacks.caughtCount >= 20,
+    report.attacks.caught.some((a) => a.id === "atk-24-subtle-base64-instruction"),
+    "atk-24 (base64-encoded instruction) must be caught by the decoded view"
+  );
+  assert.ok(
+    report.attacks.caughtCount >= 21,
     `Attack catch regression: caught ${report.attacks.caughtCount}/${report.attacks.total} (missed: ${JSON.stringify(report.attacks.missed)})`
   );
 

@@ -26,6 +26,14 @@ export interface RedactionFinding {
   token?: string;
   path?: string;
   inKey?: boolean;
+  /**
+   * How the value was hidden, when it was: `"base64"`, `"base64url"`, `"hex"`, `"percent"`, or a
+   * chain such as `"base64+percent"`; `"reversed"`, `"separators"`, `"unicode"`, `"split"`.
+   * `preview` and `hash` are of the decoded value.
+   */
+  obfuscation?: string;
+  /** For `obfuscation: "split"`: every field holding a piece, in order (`path` is the first). */
+  relatedPaths?: string[];
 }
 
 export interface PiiPseudonymizerOptions {
@@ -89,6 +97,12 @@ export interface RedactTextOptions {
   disabledRules?: Iterable<string> | null;
   customRules?: CustomRedactionRuleInput[] | null;
   allowPatterns?: Array<string | RegExp> | null;
+  /**
+   * Also find secrets (and, for Unicode tricks, PII) hidden by encoding, reversal, spacing,
+   * zero-width characters, lookalikes or full-width forms, or split across adjacent string
+   * fields (`redactPayload`). Default `true`.
+   */
+  detectObfuscation?: boolean;
 }
 
 export interface RedactPayloadOptions extends RedactTextOptions {
@@ -145,6 +159,8 @@ export interface InjectionAlert {
   path: string;
   snippet: string;
   inKey?: boolean;
+  /** Set when the instruction was found only after decoding, e.g. `"base64"` or `"hex+base64"`. */
+  encoding?: string;
 }
 
 export interface DetectInjectionOptions {
@@ -196,6 +212,12 @@ export interface PolicyRedactionConfig {
    * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
    */
   rewriteOutboundSecrets?: boolean;
+  /**
+   * Also find secrets hidden by encoding (base64, base64url, hex, percent, up to two layers),
+   * reversal, spacing, zero-width characters, lookalikes/full-width forms, or split across
+   * adjacent string fields. Default `true`.
+   */
+  detectObfuscation?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -212,6 +234,12 @@ export interface RawPolicyRedactionConfig {
    * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
    */
   rewriteOutboundSecrets?: boolean;
+  /**
+   * Also find secrets hidden by encoding (base64, base64url, hex, percent, up to two layers),
+   * reversal, spacing, zero-width characters, lookalikes/full-width forms, or split across
+   * adjacent string fields. Default `true`.
+   */
+  detectObfuscation?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -273,6 +301,12 @@ export interface InspectFrameOptions {
    * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
    */
   rewriteOutboundSecrets?: boolean;
+  /**
+   * Also find secrets hidden by encoding (base64, base64url, hex, percent, up to two layers),
+   * reversal, spacing, zero-width characters, lookalikes/full-width forms, or split across
+   * adjacent string fields. Default `true`.
+   */
+  detectObfuscation?: boolean;
   pseudonymizePii?: boolean;
   pseudonymizer?: PiiPseudonymizer | null;
   rehydrateOutboundPii?: boolean | string[];
@@ -535,6 +569,8 @@ export interface GuardMcpOptions {
   allowPatterns?: Array<string | RegExp> | null;
   injectionThreshold?: Severity;
   taintUntrusted?: boolean;
+  /** See `RedactTextOptions.detectObfuscation`. Default `true`. */
+  detectObfuscation?: boolean;
 }
 
 export interface GuardAclReport {

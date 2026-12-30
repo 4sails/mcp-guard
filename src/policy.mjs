@@ -96,6 +96,7 @@ const ALLOWED_REDACTION_KEYS = new Set([
   "redactPii",
   "redactOutboundPii",
   "rewriteOutboundSecrets",
+  "detectObfuscation",
   "pseudonymizePii",
   "rehydrateOutboundPii",
   "allowEmailDomains",
@@ -262,6 +263,12 @@ export function validatePolicy(raw) {
         throw new Error('Invalid policy: "redaction.rewriteOutboundSecrets" must be a boolean.');
       }
       normalized.redaction.rewriteOutboundSecrets = raw.redaction.rewriteOutboundSecrets;
+    }
+    if (raw.redaction.detectObfuscation !== undefined) {
+      if (typeof raw.redaction.detectObfuscation !== "boolean") {
+        throw new Error('Invalid policy: "redaction.detectObfuscation" must be a boolean.');
+      }
+      normalized.redaction.detectObfuscation = raw.redaction.detectObfuscation;
     }
     if (raw.redaction.pseudonymizePii !== undefined) {
       if (typeof raw.redaction.pseudonymizePii !== "boolean") {
