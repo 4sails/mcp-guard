@@ -74,6 +74,11 @@
           "default": false,
           "description": "Also redact PII on outbound agent -> MCP tool arguments. Off by default."
         },
+        "detectObfuscation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also find secrets hidden by encoding (base64, base64url, hex, percent-encoding, up to two layers), reversal, spacing, zero-width characters, Unicode lookalikes or full-width forms, or by splitting them across adjacent string fields. Applies to inbound redaction and outbound blocking. Set false only to rule out a false positive."
+        },
         "rewriteOutboundSecrets": {
           "type": "boolean",
           "default": false,

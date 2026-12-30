@@ -6,6 +6,16 @@ import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError } from "./limits.mjs";
+import {
+  OBFUSCATION_LIMITS,
+  REVERSED_SECRET_HINT_RE,
+  SECRET_HINT_RE,
+  buildUnicodeView,
+  createDecodeBudget,
+  decodedViews,
+  reverseString,
+  spacedOutViews,
+} from "./deobfuscate.mjs";
 
 export { DEFAULT_MAX_FRAME_DEPTH, measureJsonDepth } from "./limits.mjs";
 
@@ -399,7 +409,8 @@ export const SECRET_RULES = [
   {
     id: "SLACK_WEBHOOK",
     severity: "high",
-    pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g,
+    // Scheme and host are case-insensitive, so `HTTPS://HOOKS.SLACK.COM/...` is the same webhook.
+    pattern: /[Hh][Tt][Tt][Pp][Ss]:\/\/[Hh][Oo][Oo][Kk][Ss]\.[Ss][Ll][Aa][Cc][Kk]\.[Cc][Oo][Mm]\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/g,
   },
   {
     id: "STRIPE_SECRET_KEY",
@@ -474,7 +485,8 @@ export const SECRET_RULES = [
   {
     id: "BEARER_TOKEN",
     severity: "high",
-    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])/g,
+    // HTTP auth schemes are case-insensitive (RFC 9110 section 11.1): `bearer`, `BEARER` too.
+    pattern: /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])/g,
   },
   {
     id: "HIGH_ENTROPY_SECRET",
@@ -593,6 +605,7 @@ function normalizeOptions(options = {}) {
     disabledRules = null,
     customRules = null,
     allowPatterns = null,
+    detectObfuscation = true,
   } = options;
 
   let allowedDomains = null;
@@ -646,6 +659,11 @@ function normalizeOptions(options = {}) {
 
   return {
     rules,
+    // Encoded, reversed, spaced-out and split views look for secrets only: PII rules on decoded
+    // or reversed text would turn ordinary numbers into phone numbers. The Unicode view (full-width
+    // digits, lookalikes) uses every active rule.
+    secretRules: rules.filter((r) => !r.pii),
+    hasCustomRules: compiledCustom.length > 0,
     allowedDomains,
     detectHighEntropy,
     skipEnvelope,
@@ -653,7 +671,179 @@ function normalizeOptions(options = {}) {
     disabledSet,
     allowRegexes,
     pseudonymizer: activePseudonymizer,
+    detectObfuscation: detectObfuscation !== false,
+    // One decode budget per redactText / redactPayload call (see OBFUSCATION_LIMITS), and one
+    // budget of split-secret window characters per redactPayload call.
+    decodeBudget: createDecodeBudget(),
+    splitBudget: { remaining: SPLIT_SCAN_BUDGET },
   };
+}
+
+/**
+ * Whether a regex match is a real finding: allowlisted email domains, the rule's validator and
+ * `allowPatterns`. Shared by the plain pass and the de-obfuscation views so both decide alike.
+ */
+function acceptMatch(rule, match, secretVal, normalized) {
+  if (typeof secretVal !== "string" || secretVal.length === 0) return false;
+  if (rule.id === "EMAIL_ADDRESS" && normalized.allowedDomains) {
+    const domain = match.split("@")[1]?.toLowerCase();
+    if (domain && normalized.allowedDomains.has(domain)) return false;
+  }
+  if (rule.validate && !rule.validate(secretVal)) return false;
+  if (isAllowedValue(secretVal, normalized.allowRegexes)) return false;
+  return true;
+}
+
+// Same-length mask for matches already taken in a view, so later rules cannot match them again
+// and offsets stay valid. A control character: not a word, token or whitespace character.
+const VIEW_MASK = "\u0001";
+// Boundary placed around a split-secret window: a space, which every token class excludes and
+// every keyed rule accepts before a key name, so a match neither runs past it nor is blocked by it.
+const WINDOW_EDGE = " ";
+
+/**
+ * Runs `rules` over a view string and returns accepted matches with their value span in view
+ * offsets: `{ rule, secretVal, start, end }`. Linear: one pass per rule, as in the plain pass.
+ */
+function matchRulesInView(view, rules, normalized) {
+  const hits = [];
+  let work = view;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    const regex = rule.pattern;
+    regex.lastIndex = 0;
+    work = work.replace(regex, (match, ...args) => {
+      // replace() passes (match, ...groups, offset, string[, namedGroups]).
+      const hasNamed = args.length > 0 && typeof args[args.length - 1] === "object" && args[args.length - 1] !== null;
+      const offset = args[args.length - (hasNamed ? 3 : 2)];
+      const secretVal = rule.valueGroup ? args[rule.valueGroup - 1] : match;
+      const prefix = (rule.prefixGroup ? args[rule.prefixGroup - 1] : "") ?? "";
+      if (!acceptMatch(rule, match, secretVal, normalized)) return match;
+      const start = offset + prefix.length;
+      hits.push({
+        rule,
+        secretVal,
+        start,
+        end: start + secretVal.length,
+        matchStart: offset,
+        matchEnd: offset + match.length,
+      });
+      return prefix + VIEW_MASK.repeat(match.length - prefix.length);
+    });
+    regex.lastIndex = 0;
+  }
+  return hits;
+}
+
+/** Whether the rule already matches `text` as written (then the plain pass handles it). */
+function plainlyMatches(rule, text, normalized) {
+  const regex = rule.pattern;
+  regex.lastIndex = 0;
+  let found = false;
+  text.replace(regex, (match, ...args) => {
+    if (found) return match;
+    const secretVal = rule.valueGroup ? args[rule.valueGroup - 1] : match;
+    if (acceptMatch(rule, match, secretVal, normalized)) found = true;
+    return match;
+  });
+  regex.lastIndex = 0;
+  return found;
+}
+
+function makeObfuscatedFinding(rule, secretVal, kind, normalized) {
+  const pseudonymizer = normalized.pseudonymizer;
+  const replacement =
+    rule.pii && pseudonymizer ? pseudonymizer.pseudonymize(rule.id, secretVal) : `[REDACTED:${rule.id}]`;
+  const finding = {
+    ruleId: rule.id,
+    severity: rule.severity,
+    preview: makePreview(secretVal),
+    hash: hashSecret(secretVal),
+    obfuscation: kind,
+  };
+  if (rule.pii && pseudonymizer) finding.token = replacement;
+  return { finding, replacement };
+}
+
+/** Replaces spans (merged where they overlap; the first span's replacement wins). */
+function applySpans(text, spans) {
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  let out = "";
+  let pos = 0;
+  let cur = null;
+  for (const sp of spans) {
+    if (cur && sp.start < cur.end) {
+      if (sp.end > cur.end) cur.end = sp.end;
+      continue;
+    }
+    if (cur) {
+      out += text.slice(pos, cur.start) + cur.replacement;
+      pos = cur.end;
+    }
+    cur = { ...sp };
+  }
+  if (cur) out += text.slice(pos, cur.start) + cur.replacement;
+  return out + text.slice(cur ? cur.end : pos);
+}
+
+/**
+ * De-obfuscation pre-pass over one original string: finds secrets (and, in the Unicode view,
+ * PII) that only appear once the text is decoded, reversed, collapsed or Unicode-folded, and
+ * replaces the whole obfuscated span in the original. Runs before the plain rules so no fragment
+ * of an obfuscated secret survives a partial plain match. Matches the plain rules would find as
+ * written are left to the plain pass.
+ */
+function obfuscationPrepass(text, normalized) {
+  if (!normalized.detectObfuscation || text.length < OBFUSCATION_LIMITS.minViewLength) return null;
+  const spans = [];
+  const findings = [];
+  const take = (rule, secretVal, start, end, kind) => {
+    const { finding, replacement } = makeObfuscatedFinding(rule, secretVal, kind, normalized);
+    findings.push(finding);
+    spans.push({ start, end, replacement });
+  };
+  const secretRules = normalized.secretRules;
+
+  if (secretRules.length > 0) {
+    // 1. Encoded runs (base64, base64url, hex, \x, percent), nested up to maxDecodeDepth.
+    for (const seg of decodedViews(text, { budget: normalized.decodeBudget })) {
+      const encoded = text.slice(seg.start, seg.end);
+      for (const hit of matchRulesInView(seg.text, secretRules, normalized)) {
+        if (encoded.includes(hit.secretVal)) continue; // not hidden by the encoding
+        take(hit.rule, hit.secretVal, seg.start, seg.end, seg.chain);
+      }
+    }
+    // 2. Spaced-out runs.
+    for (const sv of spacedOutViews(text)) {
+      for (const hit of matchRulesInView(sv.view, secretRules, normalized)) {
+        const start = sv.start + 2 * hit.start;
+        const end = sv.start + 2 * (hit.end - 1) + 1;
+        if (plainlyMatches(hit.rule, text.slice(start, end), normalized)) continue;
+        take(hit.rule, hit.secretVal, start, end, "separators");
+      }
+    }
+    // 3. Reversed text (only when a reversed anchor is present, or custom rules are active).
+    const reversed =
+      normalized.hasCustomRules || REVERSED_SECRET_HINT_RE.test(text) ? reverseString(text) : "";
+    for (const hit of reversed ? matchRulesInView(reversed, secretRules, normalized) : []) {
+      if (text.includes(hit.secretVal)) continue;
+      take(hit.rule, hit.secretVal, text.length - hit.end, text.length - hit.start, "reversed");
+    }
+  }
+
+  // 4. Unicode view: zero-width/invisible characters, full-width forms, lookalikes.
+  const uv = buildUnicodeView(text);
+  if (uv) {
+    for (const hit of matchRulesInView(uv.view, normalized.rules, normalized)) {
+      const [start, end] = uv.toOriginal(hit.start, hit.end);
+      if (!uv.changedIn(start, end)) continue;
+      if (plainlyMatches(hit.rule, text.slice(start, end), normalized)) continue;
+      take(hit.rule, hit.secretVal, start, end, "unicode");
+    }
+  }
+
+  if (spans.length === 0) return null;
+  return { text: applySpans(text, spans), findings };
 }
 
 function redactStringInternal(text, normalized, contextKey = null) {
@@ -661,10 +851,10 @@ function redactStringInternal(text, normalized, contextKey = null) {
     return { text, findings: [] };
   }
 
-  const { rules, allowedDomains, detectHighEntropy, disabledSet, allowRegexes, pseudonymizer } =
-    normalized;
-  const findings = [];
-  let output = text;
+  const { rules, detectHighEntropy, disabledSet, allowRegexes, pseudonymizer } = normalized;
+  const pre = obfuscationPrepass(text, normalized);
+  const findings = pre ? pre.findings : [];
+  let output = pre ? pre.text : text;
 
   // Specific structured-field attribution before generic pattern matching (e.g. { gemini_api_key: "AIza..." })
   if (contextKey && !isAllowedValue(output, allowRegexes)) {
@@ -706,18 +896,7 @@ function redactStringInternal(text, normalized, contextKey = null) {
       const secretVal = rule.valueGroup ? args[rule.valueGroup - 1] : match;
       const prefix = rule.prefixGroup ? args[rule.prefixGroup - 1] : "";
 
-      if (rule.id === "EMAIL_ADDRESS" && allowedDomains) {
-        const domain = match.split("@")[1]?.toLowerCase();
-        if (domain && allowedDomains.has(domain)) {
-          return match;
-        }
-      }
-
-      if (rule.validate && !rule.validate(secretVal)) {
-        return match;
-      }
-
-      if (isAllowedValue(secretVal, allowRegexes)) {
+      if (!acceptMatch(rule, match, secretVal, normalized)) {
         return match;
       }
 
@@ -774,6 +953,148 @@ function redactStringInternal(text, normalized, contextKey = null) {
   return { text: output, findings };
 }
 
+// Split-secret windows: a secret split across siblings starts near the end of one field and
+// runs into the following ones. For field i the windows are the tail of field i plus the heads
+// of fields i+1..k for each k up to SPLIT_MAX_PIECES - 1 further fields, at most
+// SPLIT_WINDOW_CHARS long; every window is gated by one cheap anchor regex first, and a payload
+// scans at most SPLIT_SCAN_BUDGET window characters, so the pass stays linear.
+const SPLIT_TAIL_CHARS = 256;
+const SPLIT_WINDOW_CHARS = 512;
+const SPLIT_MAX_PIECES = 8;
+const SPLIT_SCAN_BUDGET = 2_000_000;
+
+/** Continuation that looks like part of a credential rather than an ordinary next word. */
+function looksLikeTokenContinuation(text) {
+  return /\d/.test(text) || (text.length >= 8 && /[a-z]/.test(text) && /[A-Z]/.test(text));
+}
+
+/**
+ * Finds secrets split across adjacent string siblings of one object or array
+ * (`{"a": "sk_live_51N9", "b": "x…"}`, `["AKIA", "IOSF…", "…"]`, `["KEY=", "<value>"]`), on the
+ * original values, before each field gets its own redaction (so a first piece that already looks
+ * like a token cannot be redacted alone while the rest leaks). Only matches that start in one
+ * field and cross into the next count. Where the match could end at several field boundaries
+ * (token-shaped pieces glue onto any token-shaped neighbour), the longest match that ends exactly
+ * at a field boundary wins.
+ *
+ * @param values Original string values in container order.
+ * @returns `{ spans: Map<index, span[]>, hits: [{ rule, secretVal, first, last }] }` or null.
+ */
+function findSplitSecrets(values, normalized) {
+  const n = values.length;
+  if (n < 2 || normalized.secretRules.length === 0) return null;
+  const budget = normalized.splitBudget;
+  const base = [];
+  let total = 0;
+  for (const v of values) {
+    base.push(total);
+    total += v.length;
+  }
+
+  const taken = [];
+  for (let i = 0; i < n - 1; i++) {
+    if (budget.remaining <= 0) break;
+    const head = values[i];
+    if (head.length === 0) continue;
+    const tailStart = Math.max(0, head.length - SPLIT_TAIL_CHARS);
+    // The window starts with a boundary: field i starts a new token even if the field before it
+    // ends in a word character ("deploy" + "sk_live_…").
+    const prefix = WINDOW_EDGE + head.slice(tailStart);
+    const firstEnd = prefix.length;
+    const gOrigin = base[i] + tailStart - 1; // global coordinate of window offset 0
+    const pieces = [];
+    let len = prefix.length;
+    for (let k = i + 1; k < n && k < i + SPLIT_MAX_PIECES && len < SPLIT_WINDOW_CHARS + 1; k++) {
+      const room = SPLIT_WINDOW_CHARS + 1 - len;
+      const piece = values[k].slice(0, room);
+      pieces.push({ k, piece, truncated: piece.length < values[k].length });
+      len += piece.length;
+      if (piece.length < values[k].length) break;
+    }
+    if (pieces.length === 0) continue;
+    if (!normalized.hasCustomRules && !SECRET_HINT_RE.test(prefix + pieces.map((p) => p.piece).join(""))) continue;
+
+    let aligned = null;
+    let inside = null;
+    let win = prefix;
+    for (const { k, piece, truncated } of pieces) {
+      win += piece;
+      budget.remaining -= win.length;
+      const boundary = win.length;
+      let hit = null;
+      for (const h of matchRulesInView(win + WINDOW_EDGE, normalized.secretRules, normalized)) {
+        if (h.matchStart < 1 || h.matchStart >= firstEnd || h.matchEnd <= firstEnd) continue;
+        // Trailing-whitespace rules (key blocks) may take the edge itself: end at the boundary.
+        if (h.matchEnd > boundary) {
+          h.matchEnd = boundary;
+          h.end = Math.min(h.end, boundary);
+        }
+        if (!hit || h.matchStart < hit.matchStart) hit = h;
+      }
+      if (hit) {
+        const isAligned = hit.matchEnd === boundary && !truncated;
+        const inFirst = win.slice(hit.matchStart, firstEnd);
+        // Field i may already hold a complete token that a neighbour merely continues
+        // ("…7890" + "production", "…7890" + "DE89 3704…", a key next to another key). Count that
+        // as a split only when the match ends exactly at a field boundary, the continuation looks
+        // random, and no continuation field is a secret of its own.
+        let accept = true;
+        if (plainlyMatches(hit.rule, `${inFirst}${WINDOW_EDGE}`, normalized)) {
+          const rest = win.slice(firstEnd, hit.matchEnd);
+          accept =
+            isAligned &&
+            looksLikeTokenContinuation(rest) &&
+            !pieces.some(
+              (p) => p.k <= k && normalized.secretRules.some((r) => plainlyMatches(r, p.piece, normalized))
+            );
+        }
+        if (accept) {
+          if (isAligned) aligned = { hit, k };
+          else if (!inside) inside = { hit, k };
+        }
+      }
+      if (budget.remaining <= 0) break;
+    }
+    const chosen = aligned ?? inside;
+    if (!chosen) continue;
+    const { hit } = chosen;
+    const gStart = gOrigin + hit.start;
+    const gEnd = gOrigin + hit.end;
+    if (taken.some((t) => gStart < t.gEnd && t.gStart < gEnd)) continue;
+    let last = i;
+    while (last + 1 < n && base[last + 1] < gOrigin + hit.matchEnd) last++;
+    taken.push({ gStart, gEnd, rule: hit.rule, secretVal: hit.secretVal, first: i, last });
+  }
+  if (taken.length === 0) return null;
+
+  const spans = new Map();
+  for (const t of taken) {
+    const replacement = `[REDACTED:${t.rule.id}]`;
+    for (let k = t.first; k <= t.last; k++) {
+      const s = Math.max(t.gStart, base[k]) - base[k];
+      const e = Math.min(t.gEnd, base[k] + values[k].length) - base[k];
+      if (e <= s) continue;
+      const list = spans.get(k) ?? [];
+      list.push({ start: s, end: e, replacement });
+      spans.set(k, list);
+    }
+  }
+  return { spans, hits: taken };
+}
+
+function splitFinding(hit, paths) {
+  const covered = paths.slice(hit.first, hit.last + 1);
+  return {
+    ruleId: hit.rule.id,
+    severity: hit.rule.severity,
+    preview: makePreview(hit.secretVal),
+    hash: hashSecret(hit.secretVal),
+    path: covered[0],
+    obfuscation: "split",
+    relatedPaths: covered,
+  };
+}
+
 /**
  * Redacts secrets (and optionally PII) from a string, returning sanitized text and findings.
  */
@@ -800,6 +1121,43 @@ export function redactPayload(value, options = {}) {
     !Array.isArray(value) &&
     value.jsonrpc === "2.0";
 
+  /**
+   * Split-secret detection over the string children of one array (`pathOf(idx)`) or object
+   * (`excluded(key)` for envelope/schema keys kept verbatim). Skipped paths never take part.
+   */
+  function splitAcross(node, pathOf, excluded) {
+    const values = [];
+    const indices = [];
+    const keys = [];
+    if (Array.isArray(node)) {
+      for (let idx = 0; idx < node.length; idx++) {
+        if (typeof node[idx] !== "string") continue;
+        if (normalized.skipPathSet && normalized.skipPathSet.has(pathOf(idx))) continue;
+        values.push(node[idx]);
+        indices.push(idx);
+      }
+    } else {
+      for (const [k, v] of Object.entries(node)) {
+        if (typeof v !== "string" || excluded(k)) continue;
+        // Skip paths are matched on the raw key, which is what tools.allowSecretFields lists.
+        if (normalized.skipPathSet && normalized.skipPathSet.has(pathOf(k))) continue;
+        values.push(v);
+        keys.push(k);
+      }
+    }
+    if (values.length < 2) return null;
+    const found = findSplitSecrets(values, normalized);
+    if (!found) return null;
+    if (Array.isArray(node)) {
+      const spans = new Map();
+      for (const [i, list] of found.spans) spans.set(indices[i], list);
+      return { spans, hits: found.hits, indices };
+    }
+    const spansByKey = new Map();
+    for (const [i, list] of found.spans) spansByKey.set(keys[i], list);
+    return { spansByKey, hits: found.hits, keys };
+  }
+
   function walk(node, path, depth, contextKey) {
     if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
     if (normalized.skipPathSet && path && normalized.skipPathSet.has(path)) {
@@ -825,10 +1183,27 @@ export function redactPayload(value, options = {}) {
     ancestors.add(node);
     try {
       if (Array.isArray(node)) {
-        return node.map((item, idx) => walk(item, `${path}[${idx}]`, depth + 1, null));
+        // Secrets split across adjacent string items: found on the originals, applied first.
+        const split = normalized.detectObfuscation ? splitAcross(node, (idx) => `${path}[${idx}]`) : null;
+        const outArr = node.map((item, idx) => {
+          const spans = split?.spans.get(idx);
+          return walk(spans ? applySpans(item, spans) : item, `${path}[${idx}]`, depth + 1, null);
+        });
+        if (split) {
+          const paths = split.indices.map((idx) => `${path}[${idx}]`);
+          for (const hit of split.hits) findings.push(splitFinding(hit, paths));
+        }
+        return outArr;
       }
 
       const out = {};
+      // Secrets split across adjacent string fields: found on the originals, applied first.
+      const split = normalized.detectObfuscation
+        ? splitAcross(node, (k) => (path ? `${path}.${k}` : k), (k) =>
+            (depth === 0 && isJsonRpcEnvelope && JSON_RPC_ENVELOPE_KEYS.has(k)) ||
+            (normalized.skipEnvelope && SCHEMA_METADATA_KEYS.has(k) && SAFE_SCHEMA_URI_RE.test(node[k])))
+        : null;
+      const childPaths = split ? new Map() : null;
       for (const [k, v] of Object.entries(node)) {
         // Preserve JSON-RPC 2.0 top-level envelope metadata (jsonrpc, id, method)
         if (depth === 0 && isJsonRpcEnvelope && JSON_RPC_ENVELOPE_KEYS.has(k)) {
@@ -865,7 +1240,9 @@ export function redactPayload(value, options = {}) {
         }
 
         const childPath = path ? `${path}.${outKey}` : outKey;
-        const sanitizedVal = walk(v, childPath, depth + 1, k);
+        const spans = split?.spansByKey.get(k);
+        const sanitizedVal = walk(spans ? applySpans(v, spans) : v, childPath, depth + 1, k);
+        if (childPaths) childPaths.set(k, childPath);
 
         if (outKey === "__proto__") {
           Object.defineProperty(out, outKey, {
@@ -877,6 +1254,10 @@ export function redactPayload(value, options = {}) {
         } else {
           out[outKey] = sanitizedVal;
         }
+      }
+      if (split) {
+        const paths = split.keys.map((k) => childPaths.get(k) ?? k);
+        for (const hit of split.hits) findings.push(splitFinding(hit, paths));
       }
       return out;
     } finally {

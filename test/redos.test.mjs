@@ -27,6 +27,24 @@ test("ReDoS guard: every secret, PII, and injection rule stays linear (<50ms) on
     `${"4111 1111 ".repeat(5000)}`,
     `${"123-45-".repeat(6000)}`,
     `${"DE89 3704 ".repeat(5000)}`,
+    // De-obfuscation views (src/deobfuscate.mjs): decodable runs, escapes, spacing, invisible and
+    // full-width characters, lookalikes, nested encodings, and the anchor gates.
+    "A".repeat(50000),
+    "QUFB".repeat(12500),
+    "%41".repeat(16000),
+    "41".repeat(25000),
+    "\\x41".repeat(12000),
+    "a ".repeat(25000),
+    "a|".repeat(25000),
+    "a\u200b".repeat(25000),
+    "\uFF41".repeat(50000),
+    "\u0430".repeat(50000),
+    "=".repeat(50000),
+    `${"%".repeat(25000)}${"4".repeat(25000)}`,
+    Buffer.from(Buffer.from(Buffer.from("A".repeat(20000)).toString("base64")).toString("base64")).toString("base64").slice(0, 50000),
+    "%69%67%6E%6F%72%65+".repeat(2700),
+    "yek ".repeat(12500),
+    "://a:b@".repeat(7000),
   ];
 
   for (const input of adversarialPayloads) {

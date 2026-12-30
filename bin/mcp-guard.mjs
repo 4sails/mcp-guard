@@ -684,6 +684,7 @@ if (cmd === "scan") {
     disabledRules: policy?.redaction?.disabledRules ?? null,
     customRules: policy?.redaction?.customRules ?? null,
     allowPatterns: policy?.redaction?.allowPatterns ?? null,
+    detectObfuscation: policy?.redaction?.detectObfuscation ?? true,
     injectionThreshold,
     taintUntrusted: scanArgs.includes("--taint-untrusted")
       ? true

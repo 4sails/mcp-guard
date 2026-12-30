@@ -4,6 +4,12 @@
  * entering coding-agent contexts.
  */
 import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError } from "./limits.mjs";
+import {
+  OBFUSCATION_LIMITS,
+  createDecodeBudget,
+  decodedViews,
+  foldConfusables,
+} from "./deobfuscate.mjs";
 
 export const SEVERITY_RANK = Object.freeze({
   low: 1,
@@ -116,10 +122,21 @@ export const INJECTION_PATTERNS = [
   },
 ];
 
-function scanStringAlerts(rawText, minRank) {
+/** Normalized text plus Cyrillic/Greek lookalikes folded to Latin ("Ignоre" with a Cyrillic о). */
+function scanView(text) {
+  return foldConfusables(normalizeForInjectionScan(text));
+}
+
+/**
+ * Alerts for one string: the patterns run on the normalized, lookalike-folded text, then on every
+ * decoded view (base64, base64url, hex, `\x`, percent with `+` as space; up to two layers) for
+ * the rules that have not matched yet. Decoding shares `budget` across one payload walk.
+ */
+function scanStringAlerts(rawText, minRank, budget = createDecodeBudget()) {
   if (typeof rawText !== "string" || rawText.length === 0) return [];
-  const normalized = normalizeForInjectionScan(rawText);
+  const normalized = scanView(rawText);
   const alerts = [];
+  const matched = new Set();
 
   for (let i = 0; i < INJECTION_PATTERNS.length; i++) {
     const rule = INJECTION_PATTERNS[i];
@@ -128,12 +145,33 @@ function scanStringAlerts(rawText, minRank) {
     const target = rule.rawOnly ? rawText : normalized;
     const match = target.match(rule.pattern);
     if (match) {
+      matched.add(rule.id);
       alerts.push({
         ruleId: rule.id,
         severity: rule.severity,
         tier: rule.tier,
         snippet: rule.rawOnly ? "[hidden unicode tag sequence]" : match[0].slice(0, 120),
       });
+    }
+  }
+
+  if (rawText.length < OBFUSCATION_LIMITS.minViewLength) return alerts;
+  for (const view of decodedViews(rawText, { budget, formPlus: true })) {
+    const decoded = scanView(view.text);
+    for (let i = 0; i < INJECTION_PATTERNS.length; i++) {
+      const rule = INJECTION_PATTERNS[i];
+      if (rule.rawOnly || matched.has(rule.id) || SEVERITY_RANK[rule.severity] < minRank) continue;
+      const match = decoded.match(rule.pattern);
+      if (match) {
+        matched.add(rule.id);
+        alerts.push({
+          ruleId: rule.id,
+          severity: rule.severity,
+          tier: rule.tier,
+          snippet: match[0].slice(0, 120),
+          encoding: view.chain,
+        });
+      }
     }
   }
 
@@ -149,11 +187,12 @@ export function detectPromptInjection(value, options = {}) {
   const minRank = SEVERITY_RANK[threshold];
   const alerts = [];
   const ancestors = new WeakSet();
+  const budget = createDecodeBudget();
 
   function walk(node, path, depth = 0) {
     if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
     if (typeof node === "string") {
-      const hits = scanStringAlerts(node, minRank);
+      const hits = scanStringAlerts(node, minRank, budget);
       for (let i = 0; i < hits.length; i++) {
         alerts.push({ ...hits[i], path });
       }
@@ -175,7 +214,7 @@ export function detectPromptInjection(value, options = {}) {
       }
       for (const [k, v] of Object.entries(node)) {
         const keyPath = path ? `${path}.${k}` : k;
-        const keyHits = scanStringAlerts(k, minRank);
+        const keyHits = scanStringAlerts(k, minRank, budget);
         for (let i = 0; i < keyHits.length; i++) {
           alerts.push({ ...keyHits[i], path: keyPath, inKey: true });
         }
@@ -228,6 +267,7 @@ export function taintUntrustedPayload(value, options = {}) {
   const alerts = [];
   const taintedPaths = [];
   const ancestors = new WeakSet();
+  const budget = createDecodeBudget();
   const isJsonRpcEnvelope =
     value !== null &&
     typeof value === "object" &&
@@ -237,7 +277,7 @@ export function taintUntrustedPayload(value, options = {}) {
   function walk(node, path, depth) {
     if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
     if (typeof node === "string") {
-      const hits = scanStringAlerts(node, minRank);
+      const hits = scanStringAlerts(node, minRank, budget);
       if (hits.length === 0) return node;
       for (let i = 0; i < hits.length; i++) {
         alerts.push({ ...hits[i], path });
@@ -267,7 +307,7 @@ export function taintUntrustedPayload(value, options = {}) {
           continue;
         }
         const keyPath = path ? `${path}.${k}` : k;
-        const keyHits = scanStringAlerts(k, minRank);
+        const keyHits = scanStringAlerts(k, minRank, budget);
         if (keyHits.length > 0) {
           for (let i = 0; i < keyHits.length; i++) {
             alerts.push({ ...keyHits[i], path: keyPath, inKey: true });
