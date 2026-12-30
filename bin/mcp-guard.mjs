@@ -78,8 +78,9 @@ function printHelp() {
   console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
 Quick Start (30 seconds):
-  mcp-guard setup [--local]
+  mcp-guard setup [--local | --global] [--yes]
       Interactive 3-step onboarding wizard (detects MCP configs, configures email domain & policy, wraps safely).
+      Needs a terminal; --yes applies the defaults without prompts (no domains, no policy file).
 
   mcp-guard doctor [--policy <mcp-guard.json>] [--json]
       Check Node.js, discover Cursor / Claude Desktop / Claude Code / VS Code / Windsurf MCP configs,
@@ -184,7 +185,7 @@ function suggestCommand(input) {
 const COMMAND_FLAGS = {
   setup: {
     value: new Set(),
-    bool: new Set(["--local", "--global"]),
+    bool: new Set(["--local", "--global", "--yes", "-y"]),
   },
   doctor: {
     value: new Set(["--policy"]),
@@ -529,6 +530,7 @@ if (cmd === "setup") {
   const setupOpts = {
     input: process.stdin,
     output: process.stdout,
+    assumeYes: setupArgs.includes("--yes") || setupArgs.includes("-y"),
   };
   if (setupArgs.includes("--local")) {
     setupOpts.wrapperCommand = "node";
@@ -541,6 +543,10 @@ if (cmd === "setup") {
     await runSetupWizard(setupOpts);
     process.exit(0);
   } catch (err) {
+    if (err?.code === "SETUP_NOT_INTERACTIVE") {
+      console.error(`Error: ${err.message}`);
+      process.exit(2);
+    }
     console.error(`Error: setup failed: ${err?.message || err}`);
     process.exit(2);
   }

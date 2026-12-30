@@ -663,6 +663,13 @@ export interface SetupWizardOptions extends DiscoverMcpConfigsOptions {
   output?: Writable;
   wrapperCommand?: string;
   wrapperArgs?: string[];
+  /** Apply the wrap with safe defaults and ask nothing (CLI `--yes`). Default `false`. */
+  assumeYes?: boolean;
+  /**
+   * Whether `input` is a person at a terminal. Defaults to `input.isTTY`. When `false` and
+   * `assumeYes` is not set, the wizard rejects with `code === "SETUP_NOT_INTERACTIVE"`.
+   */
+  interactive?: boolean;
 }
 
 export interface SetupWizardResult {
