@@ -874,6 +874,15 @@ export interface SarifLog {
     };
     columnKind: "utf16CodeUnits";
     results: SarifResult[];
+    /** Present only when results were left out to stay within GitHub's 25,000 per run. */
+    invocations?: Array<{
+      executionSuccessful: boolean;
+      toolExecutionNotifications: Array<{
+        level: SarifLevel;
+        descriptor: { id: string };
+        message: { text: string };
+      }>;
+    }>;
   }>;
 }
 

@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { parseJsonc } from "../src/jsonc.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   guardMcpResponse,
@@ -489,11 +490,25 @@ function readInputSource(filePath) {
   }
 }
 
+/**
+ * Where a JSON text is invalid, without quoting it: JSON.parse messages include nearby input,
+ * which in an MCP export can be part of a secret (same rule as the policy loader).
+ */
+function jsonErrorWhere(text) {
+  try {
+    parseJsonc(text);
+  } catch (err) {
+    return String(err?.message ?? "").replace(/^Invalid JSON /, "") || "unknown position";
+  }
+  // Valid JSONC but not JSON: comments or trailing commas.
+  return "comments or trailing commas are not allowed";
+}
+
 function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
   if (!forceJsonl) {
     try {
       return { format: "json", data: JSON.parse(raw) };
-    } catch (jsonErr) {
+    } catch {
       const nonEmptyLines = raw
         .split(/\r?\n/)
         .map((text, idx) => ({ line: idx + 1, raw: text, text: text.trim() }))
@@ -504,9 +519,9 @@ function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
         for (const entry of nonEmptyLines) {
           try {
             records.push({ line: entry.line, value: JSON.parse(entry.text), source: entry.raw });
-          } catch (lineErr) {
+          } catch {
             console.error(
-              `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${lineErr.message}`
+              `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${jsonErrorWhere(entry.raw)}`
             );
             process.exit(2);
           }
@@ -514,7 +529,7 @@ function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
         return { format: "jsonl", records };
       }
 
-      console.error(`Error: invalid JSON in ${sourceLabel}: ${jsonErr.message}`);
+      console.error(`Error: invalid JSON in ${sourceLabel}: ${jsonErrorWhere(raw)}`);
       process.exit(2);
     }
   }
@@ -533,9 +548,9 @@ function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
   for (const entry of nonEmptyLines) {
     try {
       records.push({ line: entry.line, value: JSON.parse(entry.text), source: entry.raw });
-    } catch (lineErr) {
+    } catch {
       console.error(
-        `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${lineErr.message}`
+        `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${jsonErrorWhere(entry.raw)}`
       );
       process.exit(2);
     }
@@ -652,7 +667,13 @@ function toArtifactUri(filePath) {
  */
 function printAndExit(text, code) {
   return new Promise(() => {
-    process.stdout.write(`${text}\n`, () => process.exit(code));
+    // A closed pipe (EPIPE) or full disk must not look like a clean scan: exit 2, never 0.
+    const failed = (err) => {
+      console.error(`Error: could not write the report to stdout (${err?.code || err?.message || err}).`);
+      process.exit(2);
+    };
+    process.stdout.once("error", failed);
+    process.stdout.write(`${text}\n`, (err) => (err ? failed(err) : process.exit(code)));
   });
 }
 
@@ -765,6 +786,9 @@ if (cmd === "scan") {
       toolVersion: VERSION,
       customRules: policy?.redaction?.customRules ?? null,
     });
+    for (const n of log.runs[0].invocations?.[0]?.toolExecutionNotifications ?? []) {
+      console.error(`Warning: ${n.message.text}`);
+    }
     await printAndExit(JSON.stringify(log, null, 2), unsafe ? 1 : 0);
   }
 

@@ -39,6 +39,14 @@ const SECURITY_SEVERITY = Object.freeze({
   low: "3.0",
 });
 
+// GitHub code scanning limits per run (larger uploads are rejected or truncated by GitHub).
+const GITHUB_MAX_RESULTS = 25000;
+const GITHUB_MAX_RULES = 25000;
+const GITHUB_MAX_TAGS = 20;
+const GITHUB_MAX_SHORT_DESCRIPTION = 1024;
+const SEVERITY_ORDER = { critical: 4, high: 3, medium: 2, low: 1 };
+export const RESULTS_TRUNCATED_ID = "MCPG_RESULTS_TRUNCATED";
+
 const MAX_MESSAGE_PATH_CHARS = 200;
 const MAX_LOGICAL_PATH_CHARS = 1000;
 // Bounds on the position index (see buildPathTrie): longer paths and anything past the total
@@ -492,6 +500,116 @@ function truncate(s, max) {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
+// ---------------------------------------------------------------------------------------------
+// JSON paths are built from object keys, and keys are attacker-controlled text: an injection
+// phrase used as a key, markdown link syntax that GitHub renders in message.text, bidi overrides
+// that reorder what a reviewer sees. Every path written to SARIF goes through safePath().
+
+// Path tokens we write ourselves and keep as they are: array indices, redaction and key
+// placeholders, PII pseudonyms.
+const PATH_TOKEN_RE = /\[\d+\]|\[(?:REDACTED|KEY):[A-Z0-9_]+\]|\[[A-Z]+_\d+\]/g;
+// Characters that hide or reorder text: C0/C1 controls, soft hyphen, Arabic letter mark,
+// Mongolian vowel separator, zero-width and directional marks, line/paragraph separators,
+// bidi embeddings/overrides/isolates, word joiners, BOM, Unicode tags, lone surrogates.
+const UNSAFE_CHAR_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{E0000}-\u{E007F}\u{D800}-\u{DFFF}]/gu;
+
+function neutraliseText(text) {
+  return text
+    .replace(UNSAFE_CHAR_RE, (ch) => `<U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`)
+    .replace(/\[/g, "\uFF3B")
+    .replace(/\]/g, "\uFF3D");
+}
+
+/** A JSON path that is safe to show: key text cannot form links, hide or reorder characters. */
+function safePath(path) {
+  let out = "";
+  let last = 0;
+  PATH_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = PATH_TOKEN_RE.exec(path)) !== null) {
+    out += neutraliseText(path.slice(last, m.index)) + m[0];
+    last = m.index + m[0].length;
+  }
+  out += neutraliseText(path.slice(last));
+  // `[text](target)` is a link in GitHub's rendering of message text; our own tokens end in `]`.
+  return out.replace(/\]\(/g, "] (");
+}
+
+/**
+ * Index of the first character of the last segment of `path` in `root` (the parsed document),
+ * or -1. Keys may contain "." and "[", so segments are resolved against the actual keys,
+ * longest match first.
+ */
+function lastSegmentStart(root, path) {
+  let node = root;
+  let pos = 0;
+  let segStart = 0;
+  for (let steps = 0; steps < 512 && pos < path.length; steps++) {
+    if (Array.isArray(node)) {
+      const m = /^\[(\d+)\]/.exec(path.slice(pos, pos + 24));
+      if (!m) return -1;
+      segStart = pos;
+      node = node[Number(m[1])];
+      pos += m[0].length;
+      continue;
+    }
+    if (!node || typeof node !== "object") return -1;
+    const from = pos === 0 ? 0 : path[pos] === "." ? pos + 1 : -1;
+    if (from < 0) return -1;
+    let best = null;
+    for (const k of Object.keys(node)) {
+      if (k.length <= (best?.length ?? -1) || !path.startsWith(k, from)) continue;
+      const after = path[from + k.length];
+      if (after === undefined || after === "." || after === "[") best = k;
+    }
+    if (best === null) return -1;
+    segStart = from;
+    node = node[best];
+    pos = from + best.length;
+  }
+  return pos === path.length ? segStart : -1;
+}
+
+/**
+ * Path rewrites for keys that matched a prompt-injection rule: the key becomes
+ * `[KEY:<RULE>]`, in that alert's path and in the path of everything below the key.
+ */
+function injectionKeyRewrites(alerts, source) {
+  const keyAlerts = alerts.filter((a) => a.inKey && typeof a.path === "string" && a.path);
+  if (keyAlerts.length === 0) return [];
+  let root;
+  if (typeof source === "string") {
+    try {
+      root = JSON.parse(source);
+    } catch {
+      root = undefined;
+    }
+  }
+  const rewrites = new Map();
+  for (const a of keyAlerts) {
+    if (rewrites.has(a.path)) continue;
+    const start = root === undefined ? -1 : lastSegmentStart(root, a.path);
+    const placeholder = `[KEY:${a.ruleId}]`;
+    // Unresolvable (e.g. the key was itself redacted first): drop the whole path.
+    rewrites.set(a.path, start <= 0 ? placeholder : `${a.path.slice(0, start)}${placeholder}`);
+  }
+  // Longest first, so a rewrite below an injection key keeps that ancestor's raw prefix for
+  // the shorter rewrite to replace next.
+  return [...rewrites].sort((x, y) => y[0].length - x[0].length);
+}
+
+function applyRewrites(path, rewrites) {
+  let out = path;
+  for (const [from, to] of rewrites) {
+    if (out === from) out = to;
+    else if (out.startsWith(from) && (out[from.length] === "." || out[from.length] === "[")) {
+      out = to + out.slice(from.length);
+    }
+  }
+  return out;
+}
+
 function describePath(path) {
   return path ? `JSON path "${truncate(path, MAX_MESSAGE_PATH_CHARS)}"` : "the document root";
 }
@@ -549,6 +667,9 @@ export function buildSarifLog(scans = [], options = {}) {
     }
     if (items.length === 0) continue;
 
+    const rewrites = injectionKeyRewrites(report.injectionAlerts ?? [], source);
+    for (const it of items) it.shownPath = safePath(applyRewrites(it.path, rewrites));
+
     let trie = null;
     let starts = null;
     if (source !== null) {
@@ -576,7 +697,8 @@ export function buildSarifLog(scans = [], options = {}) {
         physicalLocation.region = { startLine };
       }
 
-      const where = describePath(it.path) + (it.inKey ? " (in an object key)" : "");
+      const shown = it.shownPath;
+      const where = describePath(shown) + (it.inKey ? " (in an object key)" : "");
       let text;
       if (it.kind === "acl") {
         text =
@@ -589,22 +711,22 @@ export function buildSarifLog(scans = [], options = {}) {
       }
 
       const location = { physicalLocation };
-      if (it.path) {
+      if (shown) {
         location.logicalLocations = [
-          { fullyQualifiedName: truncate(it.path, MAX_LOGICAL_PATH_CHARS), kind: "member" },
+          { fullyQualifiedName: truncate(shown, MAX_LOGICAL_PATH_CHARS), kind: "member" },
         ];
       }
 
       // Identity of a finding: rule, file, record and JSON path, plus an ordinal for repeats of
       // the same rule on the same path. Never the value or its hash.
-      const idParts = [FINGERPRINT_KEY, ruleId, uri, String(startLine), it.path, it.inKey ? "k" : "v"];
+      const idParts = [FINGERPRINT_KEY, ruleId, uri, String(startLine), shown, it.inKey ? "k" : "v"];
       const idKey = idParts.join("\u0000");
       const ordinal = (ordinals.get(idKey) ?? 0) + 1;
       ordinals.set(idKey, ordinal);
       const fp = fingerprint([...idParts, String(ordinal)]);
 
       const properties = { category: it.kind, severity };
-      if (it.path) properties.jsonPath = truncate(it.path, MAX_LOGICAL_PATH_CHARS);
+      if (shown) properties.jsonPath = truncate(shown, MAX_LOGICAL_PATH_CHARS);
       if (it.inKey) properties.inKey = true;
       if (it.tier) properties.tier = it.tier;
 
@@ -623,25 +745,62 @@ export function buildSarifLog(scans = [], options = {}) {
     }
   }
 
+  // GitHub limits: keep the most severe results, and say what was left out.
+  let kept = results;
+  let omitted = 0;
+  if (results.length > GITHUB_MAX_RESULTS) {
+    const order = results.map((r, i) => i);
+    order.sort((a, b) => (SEVERITY_ORDER[results[b].properties.severity] ?? 0) - (SEVERITY_ORDER[results[a].properties.severity] ?? 0) || a - b);
+    const keep = new Set(order.slice(0, GITHUB_MAX_RESULTS));
+    kept = results.filter((_, i) => keep.has(i));
+    omitted = results.length - kept.length;
+  }
+  let rules = table.rules;
+  if (rules.length > GITHUB_MAX_RULES) {
+    // Only custom rules can push the table this far: keep built-ins and the referenced ones.
+    const used = new Set(kept.map((r) => r.ruleId));
+    const builtIns = SECRET_RULES.length + PII_RULES.length + INJECTION_PATTERNS.length + 1;
+    rules = table.rules.filter((r, i) => i < builtIns || used.has(r.id)).slice(0, GITHUB_MAX_RULES);
+    const index = new Map(rules.map((r, i) => [r.id, i]));
+    kept = kept.filter((r) => index.has(r.ruleId)).map((r) => ({ ...r, ruleIndex: index.get(r.ruleId) }));
+    omitted = results.length - kept.length;
+  }
+  for (const r of rules) {
+    if (r.shortDescription.text.length > GITHUB_MAX_SHORT_DESCRIPTION) {
+      r.shortDescription = { text: truncate(r.shortDescription.text, GITHUB_MAX_SHORT_DESCRIPTION - 1) };
+    }
+    if (r.properties.tags.length > GITHUB_MAX_TAGS) r.properties.tags = r.properties.tags.slice(0, GITHUB_MAX_TAGS);
+  }
+
   const driver = {
     name: "mcp-guard",
     informationUri: INFORMATION_URI,
-    rules: table.rules,
+    rules,
   };
   if (typeof toolVersion === "string" && toolVersion) {
     driver.version = toolVersion;
     driver.semanticVersion = toolVersion;
   }
 
-  return {
-    $schema: SARIF_SCHEMA,
-    version: "2.1.0",
-    runs: [
+  const run = { tool: { driver }, columnKind: "utf16CodeUnits", results: kept };
+  if (omitted > 0) {
+    run.invocations = [
       {
-        tool: { driver },
-        columnKind: "utf16CodeUnits",
-        results,
+        executionSuccessful: true,
+        toolExecutionNotifications: [
+          {
+            level: "warning",
+            descriptor: { id: RESULTS_TRUNCATED_ID },
+            message: {
+              text:
+                `${omitted} results omitted: GitHub code scanning accepts at most ` +
+                `${GITHUB_MAX_RESULTS} results per run; the most severe ${kept.length} are included.`,
+            },
+          },
+        ],
       },
-    ],
-  };
+    ];
+  }
+
+  return { $schema: SARIF_SCHEMA, version: "2.1.0", runs: [run] };
 }

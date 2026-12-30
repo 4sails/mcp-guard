@@ -43,6 +43,27 @@ SARIF files are uploaded to third-party services and are often readable by every
 - the value's SHA-256 fingerprint (`hash` in the JSON report), because a short hash of a low-entropy value such as a phone number can be reversed by trying every candidate;
 - the matched prompt-injection text and any source snippet.
 
+### Object keys in JSON paths
+
+Paths are built from object keys, and keys are text from the scanned data, so they are cleaned before they reach `message.text`, `logicalLocations` or `properties.jsonPath`:
+
+- A key that matched a prompt-injection rule is replaced with `[KEY:<RULE>]`, in that alert's path and in the path of every finding below it. If the key cannot be traced in the source (for example because a secret in the same key was redacted first), the whole path becomes `[KEY:<RULE>]`.
+- Keys that hold a secret (or PII, unless `--no-pii`) are already `[REDACTED:<RULE>]` or a pseudonym.
+- In every other key, `[` and `]` become `［` and `］`, and `](` cannot appear, so key text cannot form a link in GitHub's rendering. Control characters, bidi embeddings, overrides and isolates (U+202A–U+202E, U+2066–U+2069), zero-width characters, line separators, the BOM, Unicode tag characters (U+E0000–U+E007F) and lone surrogates are written as `<U+XXXX>`. Array indices (`[0]`) and mcp-guard's own placeholders keep their brackets.
+
+### GitHub limits
+
+GitHub accepts at most 25,000 results per run. Past that, `scan` keeps the most severe 25,000 and adds a run-level notification (`invocations[0].toolExecutionNotifications`, id `MCPG_RESULTS_TRUNCATED`) saying how many were left out. It also prints a warning on stderr and still exits `1`. Rule descriptions are capped at 1,024 characters and tags at 20 per rule. If custom rules push the table past 25,000 rules, only the built-in rules and those with results are kept.
+
+### Other limits
+
+- **File names are copied as given.** A secret in a file or directory name reaches `artifactLocation.uri`, because GitHub needs the real path to link the result. Don't name files after credentials.
+- **One bad input stops the whole scan.** An unparseable or over-deep (more than 256 levels) file is a usage error: exit `2`, no SARIF at all, never a partial log. Parse errors give the line and column only, never input text.
+- **Long paths are shortened.** Paths are cut to 200 characters in messages and 1,000 in `jsonPath` and logical locations.
+- **`--no-pii` leaves PII in keys.** PII used as an object key is then not redacted and shows in paths.
+- **Upload size is not checked.** GitHub's 10 MB (compressed) upload limit is not enforced; split very large scans with several `category` values.
+- **Output must be fully written.** If stdout cannot be written (closed pipe, full disk), `scan` exits `2`, never `0` with no output.
+
 ## Fingerprints
 
 Each result has two `partialFingerprints`:

@@ -9,8 +9,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **`mcp-guard scan --format sarif` (`src/sarif.mjs`, `bin/mcp-guard.mjs`, `docs/sarif.md`):** prints a SARIF 2.1.0 log for GitHub code scanning and other SARIF tools. Every built-in rule (secrets, PII, prompt injection, ACL) gets a name, descriptions, help, `level` and GitHub `security-severity`; custom policy rules get an entry too. Results point at the file, line and column of the JSON value and carry the JSON path. The log never contains the value, its preview, its SHA-256 fingerprint or the source line, and `--show-previews` is refused with it. `partialFingerprints` come from rule, file, record and path only (stable across secret rotation and reformatting), and pre-set `primaryLocationLineHash` so `upload-sarif` does not hash secret-bearing lines. In SARIF mode `scan` takes several files and writes one run. Also `buildSarifLog()` for programmatic use. Closes the SARIF part of #45.
 
+### Security
+- **SARIF paths no longer carry raw object-key text (`src/sarif.mjs`):** a key that matched a prompt-injection rule is written as `[KEY:<RULE>]`, also in the paths of findings below it. Other key text is neutralised: no link syntax, and control, bidi, isolate, zero-width and tag characters are written as `<U+XXXX>`. This covers `message.text`, `logicalLocations`, `properties.jsonPath` and the fingerprints.
+- **`mcp-guard scan` parse errors no longer quote the input (`bin/mcp-guard.mjs`):** JSON and JSONL errors give the line and column only, as the policy loader does, because `JSON.parse` messages include nearby text that can be part of a secret.
+
 ### Fixed
-- **`mcp-guard scan` could cut a large report short on macOS (`bin/mcp-guard.mjs`):** stdout to a pipe is asynchronous there, and the command exited right after `console.log()`, so output past 64 KiB was lost (invalid JSON). The report is now fully written before exit.
+- **`mcp-guard scan` could cut a large report short on macOS (`bin/mcp-guard.mjs`):** stdout to a pipe is asynchronous there, and the command exited right after `console.log()`, so output past 64 KiB was lost (invalid JSON). The report is now fully written before exit. If stdout cannot be written (EPIPE, full disk), `scan` exits `2` instead of `0`.
+- **SARIF runs stay within GitHub's limits (`src/sarif.mjs`):** at most 25,000 results per run, most severe first, with a run-level notification and a stderr warning when results are left out; rule descriptions are capped at 1,024 characters and tags at 20.
 
 ### Changed
 - **`mcp-guard scan` refuses extra file arguments without `--format sarif` (`bin/mcp-guard.mjs`):** before, `scan a.json b.json` scanned only `a.json` and silently ignored the rest; it now exits `2` and says to use `--format sarif` for several files.

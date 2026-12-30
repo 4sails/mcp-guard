@@ -66,6 +66,19 @@ const KEYS = {
     "name", "index", "fullyQualifiedName", "decoratedName", "parentIndex", "kind", "properties",
   ],
   artifactContent: ["text", "binary", "rendered", "properties"],
+  invocation: [
+    "commandLine", "arguments", "responseFiles", "startTimeUtc", "endTimeUtc", "exitCode",
+    "ruleConfigurationOverrides", "notificationConfigurationOverrides",
+    "toolExecutionNotifications", "toolConfigurationNotifications", "exitCodeDescription",
+    "exitSignalName", "exitSignalNumber", "processStartFailureMessage", "executionSuccessful",
+    "machine", "account", "processId", "executableLocation", "workingDirectory",
+    "environmentVariables", "stdin", "stdout", "stderr", "stdoutStderr", "properties",
+  ],
+  notification: [
+    "locations", "message", "level", "threadId", "timeUtc", "exception", "descriptor",
+    "associatedRule", "properties",
+  ],
+  reportingDescriptorReference: ["id", "index", "guid", "toolComponent", "properties"],
 };
 
 const GITHUB_MAX_RESULTS_PER_RUN = 25000;
@@ -328,6 +341,36 @@ export function validateSarif(log) {
         if (ids.has(r?.id)) err(`${dp}.rules[${i}].id`, `duplicate rule id "${r.id}"`);
         ids.add(r?.id);
       });
+    }
+    if (run.invocations !== undefined) {
+      if (!Array.isArray(run.invocations)) err(`${rp}.invocations`, "expected array");
+      else {
+        run.invocations.forEach((inv, ii) => {
+          const ip = `${rp}.invocations[${ii}]`;
+          if (!keys(inv, "invocation", ip)) return;
+          if (typeof inv.executionSuccessful !== "boolean") err(`${ip}.executionSuccessful`, "is required (boolean)");
+          for (const listName of ["toolExecutionNotifications", "toolConfigurationNotifications"]) {
+            const list = inv[listName];
+            if (list === undefined) continue;
+            if (!Array.isArray(list)) {
+              err(`${ip}.${listName}`, "expected array");
+              continue;
+            }
+            list.forEach((n, ni) => {
+              const np = `${ip}.${listName}[${ni}]`;
+              if (!keys(n, "notification", np)) return;
+              if (n.message === undefined) err(`${np}.message`, "is required");
+              else message(n.message, `${np}.message`);
+              if (n.level !== undefined && !LEVELS.has(n.level)) err(`${np}.level`, `invalid level "${n.level}"`);
+              if (n.descriptor !== undefined && keys(n.descriptor, "reportingDescriptorReference", `${np}.descriptor`)) {
+                str(n.descriptor.id, `${np}.descriptor.id`);
+              }
+              propertyBag(n.properties, `${np}.properties`);
+            });
+          }
+          propertyBag(inv.properties, `${ip}.properties`);
+        });
+      }
     }
     if (run.columnKind !== undefined && !COLUMN_KINDS.has(run.columnKind)) {
       err(`${rp}.columnKind`, `invalid columnKind "${run.columnKind}"`);
