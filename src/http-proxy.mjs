@@ -4,8 +4,9 @@
  * taint/block prompt-injection tripwire, and structured JSONL audit core as `src/proxy.mjs`.
  *
  * Every request is checked for an allowed `Host` (DNS-rebinding defence) and, when present, an
- * allowed `Origin`, as the MCP Streamable HTTP transport requires (`origin-guard.mjs`). Refused
- * requests get 403 and never reach the upstream.
+ * allowed `Origin` (its own or `--allow-origin`), as the MCP Streamable HTTP transport requires
+ * (`origin-guard.mjs`). Refused requests get 403 and never reach the upstream. `Cookie` is not
+ * forwarded unless `forwardCookies` is set.
  */
 import http from "node:http";
 import { createRequestGuard, formatHostForUrl } from "./origin-guard.mjs";
@@ -201,11 +202,12 @@ function resolveTargetUrl(upstreamBase, reqUrl) {
   return target;
 }
 
-function filterRequestHeaders(rawHeaders) {
+function filterRequestHeaders(rawHeaders, { forwardCookies = false } = {}) {
   const out = {};
   for (const [k, v] of Object.entries(rawHeaders || {})) {
     const lower = k.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower) || v === undefined) continue;
+    if (lower === "cookie" && !forwardCookies) continue;
     out[k] = Array.isArray(v) ? v.join(", ") : String(v);
   }
   return out;
@@ -301,8 +303,11 @@ export async function startHttpProxy(options = {}) {
     getPort: () => actualPort,
     allowedHosts: options.allowedHosts ?? [],
     allowedOrigins: options.allowedOrigins ?? [],
-    originMode: "loopback",
+    originMode: "own",
   });
+  // Browser cookies for 127.0.0.1 belong to whatever else runs locally; never hand them to a
+  // remote MCP server unless asked to.
+  const forwardCookies = options.forwardCookies === true;
   const refusedReasons = new Set();
 
   const baseInspectOpts = resolveInspectOptions(options, { pseudonymizer: null });
@@ -515,7 +520,7 @@ export async function startHttpProxy(options = {}) {
     }
 
     const targetUrl = resolveTargetUrl(upstreamBase, reqUrl);
-    const forwardHeaders = filterRequestHeaders(req.headers);
+    const forwardHeaders = filterRequestHeaders(req.headers, { forwardCookies });
     const reqSessionId = getHeaderSessionId(req);
     const sessionCtx = resolveSessionContext(reqSessionId);
 

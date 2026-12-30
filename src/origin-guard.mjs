@@ -100,9 +100,11 @@ function normalizeAllowedOrigins(list) {
  * - `getPort()`: the actual listening port (known only after `listen()`).
  * - `allowedHosts`: extra `Host` names accepted on any port (e.g. a Docker service name).
  * - `allowedOrigins`: extra exact origins accepted (e.g. `https://app.example.com`).
- * - `originMode`: `"same-origin"` (the UI: Origin must equal the request's own origin) or
- *   `"loopback"` (http-proxy: own origin or any loopback origin, e.g. MCP Inspector on
- *   http://localhost:6274).
+ * - `originMode`: `"same-origin"` (the UI: Origin must be the request's own `http://` origin)
+ *   or `"own"` (http-proxy: its own origin over http or https, e.g. behind a TLS terminator).
+ *   Other local pages (any `http://localhost:<port>`) are different origins and are refused:
+ *   accepting them would let any local web page send blind tool calls. A browser client such
+ *   as MCP Inspector must be listed in `allowedOrigins`.
  *
  * `checkHost(req)` and `checkOrigin(req)` return `null` when allowed, otherwise a short reason
  * code safe to log (`host_not_allowed`, `origin_not_allowed`, `cross_site_fetch`).
@@ -154,7 +156,6 @@ export function createRequestGuard(options = {}) {
     // Own origin. The UI is plain http; the proxy may sit behind a TLS terminator.
     const sameScheme = originMode === "same-origin" ? parsed.origin.startsWith("http:") : true;
     if (ownHost && sameScheme && parsed.host === ownHost.host) return null;
-    if (originMode === "loopback" && isLoopbackHostname(parsed.hostname)) return null;
     return "origin_not_allowed";
   }
 

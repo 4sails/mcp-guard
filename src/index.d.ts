@@ -370,10 +370,12 @@ export interface HttpProxyOptions extends InspectFrameOptions {
    */
   allowedHosts?: string[];
   /**
-   * Extra exact browser origins accepted (e.g. `https://app.example.com`). The proxy's own
-   * origin and loopback origins are always accepted; requests without `Origin` are accepted.
+   * Extra exact browser origins accepted (e.g. `http://localhost:6274` for MCP Inspector).
+   * Only the proxy's own origin is accepted otherwise; requests without `Origin` are accepted.
    */
   allowedOrigins?: string[];
+  /** Forward the client's `Cookie` header upstream. Default `false` (stripped). */
+  forwardCookies?: boolean;
 }
 
 export interface HttpProxyHandle {

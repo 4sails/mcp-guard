@@ -124,9 +124,10 @@ Runtime & CI Commands:
                        [--taint-untrusted | --no-taint] [--block-injections] [--block-min-rules <n>]
                        [--injection-threshold <low|medium|high|critical>] [--no-pii] [--pseudonymize-pii]
                        [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                       [--allow-host name1,name2] [--allow-origin https://app.example.com]
+                       [--allow-host name1,name2] [--allow-origin http://localhost:6274] [--forward-cookies]
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
-      Refuses foreign Host headers and browser Origins other than its own or loopback (403).
+      Refuses foreign Host headers and browser Origins other than its own or --allow-origin (403);
+      Cookie headers are not forwarded upstream unless --forward-cookies.
 
   mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
                  [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
@@ -238,6 +239,7 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--forward-cookies",
     ]),
   },
   wrap: {
@@ -976,6 +978,7 @@ if (cmd === "http-proxy") {
       port,
       allowedHosts: parseCommaSeparatedFlags(flags, "--allow-host", { lowerCase: true }) ?? [],
       allowedOrigins: parseCommaSeparatedFlags(flags, "--allow-origin") ?? [],
+      forwardCookies: flags.includes("--forward-cookies"),
     });
     const shutdown = () => {
       handle.close().finally(() => process.exit(0));

@@ -172,11 +172,46 @@ test("http-proxy rejects foreign Origins with 403 before contacting upstream", a
     assert.equal((await send({ Origin: "null" })).status, 403);
     assert.equal(upstream.calls.length, 0, "a refused request must never reach upstream");
 
+    // Any other local page is a different origin too: it could send blind tools/call.
+    assert.equal((await send({ Origin: "http://localhost:3000" })).status, 403);
+    assert.equal((await send({ Origin: "http://localhost:6274" })).status, 403, "Inspector needs --allow-origin");
+    assert.equal(upstream.calls.length, 0, "a refused request must never reach upstream");
+
     assert.equal((await send({})).status, 200, "non-browser MCP clients send no Origin");
-    assert.equal((await send({ Origin: "http://localhost:6274" })).status, 200, "local browser clients (MCP Inspector)");
     assert.equal((await send({ Origin: `http://${host}` })).status, 200, "own origin");
-    assert.equal(upstream.calls.length, 3);
+    assert.equal(upstream.calls.length, 2);
   });
+});
+
+test("http-proxy accepts a local browser client only via allowedOrigins", async () => {
+  await withProxy({ allowedOrigins: ["http://localhost:6274"] }, async ({ port }) => {
+    const send = (origin) =>
+      rawRequest(port, {
+        method: "POST",
+        path: "/mcp",
+        headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json", Origin: origin },
+        body: RPC,
+      });
+    assert.equal((await send("http://localhost:6274")).status, 200);
+    assert.equal((await send("http://localhost:3000")).status, 403);
+  });
+});
+
+test("http-proxy strips Cookie before contacting upstream unless forwardCookies", async () => {
+  for (const [opts, expectCookie] of [[{}, false], [{ forwardCookies: true }, true]]) {
+    await withProxy(opts, async ({ port }, upstream) => {
+      const r = await rawRequest(port, {
+        method: "POST",
+        path: "/mcp",
+        headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json", Cookie: "session=abc" },
+        body: RPC,
+      });
+      assert.equal(r.status, 200);
+      const sent = upstream.calls[0].init.headers;
+      const names = Object.keys(sent).map((k) => k.toLowerCase());
+      assert.equal(names.includes("cookie"), expectCookie, JSON.stringify(opts));
+    });
+  }
 });
 
 test("http-proxy rejects a foreign Host header (DNS rebinding), including on health", async () => {
