@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **`mcp-guard ui` and `mcp-guard http-proxy` answered DNS-rebinding and cross-origin requests (`src/origin-guard.mjs`, `src/ui.mjs`, `src/http-proxy.mjs`):** `curl -H 'Host: evil.example:8788' http://127.0.0.1:8788/api/doctor` returned 200 with local config paths, cross-origin POSTs to the dashboard API were accepted, and the HTTP proxy lacked the `Origin` validation the MCP Streamable HTTP transport requires. Both servers now refuse (`403`) a `Host` that is not a loopback name (with the bound port on loopback binds), and the proxy refuses any present `Origin` other than its own or one listed with `--allow-origin` (other local pages such as `http://localhost:3000` are refused too; MCP Inspector in browser mode needs `--allow-origin http://localhost:6274`). The proxy also no longer forwards the client's `Cookie` header upstream unless `--forward-cookies` is passed. The dashboard API accepts only same-origin or no-`Origin` requests, rejects `Sec-Fetch-Site: cross-site`, and requires `Content-Type: application/json` on POST. Refused requests never reach the upstream.
+
+### Added
+- **`--allow-host` (`ui`, `http-proxy`), `--allow-origin` and `--forward-cookies` (`http-proxy`):** extra host names (any port), exact browser origins to accept, and opting back into cookie forwarding; also `allowedHosts` / `allowedOrigins` / `forwardCookies` options on `startUiServer()` / `startHttpProxy()`.
+
+### Fixed
+- **IPv6 bind URLs:** `ui` and `http-proxy` now print `http://[::1]:<port>` instead of an invalid `http://::1:<port>`.
+
 ## [1.1.2] - 2026-12-30
 
 ### Fixed
