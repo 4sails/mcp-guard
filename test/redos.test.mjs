@@ -9,7 +9,10 @@ import {
   INJECTION_PATTERNS,
 } from "../src/index.mjs";
 
-const MAX_RULE_MS = 50;
+// 50 ms on 50 KB. Under V8 coverage instrumentation (the CI coverage job), hand-written scanning
+// loops run several times slower while native regex does not, so that job allows 3x; every
+// other job enforces 50 ms. A super-linear path would blow far past either.
+const MAX_RULE_MS = process.env.NODE_V8_COVERAGE ? 150 : 50;
 
 test("ReDoS guard: every secret, PII, and injection rule stays linear (<50ms) on 50KB adversarial inputs", () => {
   const beginHeader = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");

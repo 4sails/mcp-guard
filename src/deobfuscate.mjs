@@ -259,9 +259,10 @@ function percentRuns(text, out) {
 // Two separated hex bytes in a row, somewhere: a bounded pre-check before the full scan.
 const SEPARATED_HEX_HINT_RE = /[0-9A-Fa-f]{2}[ :,-] ?(?:0[xX])?[0-9A-Fa-f]{2}[ :,-]/;
 
-function separatedHexRuns(text, out) {
+function separatedHexRuns(text, out, skip = []) {
   if (!SEPARATED_HEX_HINT_RE.test(text)) return;
   const n = text.length;
+  let skipIdx = 0;
   const unitEnd = (p) => {
     if (text[p] === "0" && (text[p + 1] === "x" || text[p + 1] === "X") && isHexAt(text, p + 2) && isHexAt(text, p + 3) && !isAlnumAt(text, p + 4)) {
       return p + 4;
@@ -271,6 +272,12 @@ function separatedHexRuns(text, out) {
   };
   let i = 0;
   while (i < n) {
+    // Inside a hex dump block already decoded as a whole: skip it.
+    while (skipIdx < skip.length && skip[skipIdx].end <= i) skipIdx++;
+    if (skipIdx < skip.length && skip[skipIdx].start <= i) {
+      i = skip[skipIdx].end;
+      continue;
+    }
     if (!isHexAt(text, i) || isAlnumAt(text, i - 1)) {
       i++;
       continue;
@@ -394,6 +401,8 @@ function decodeBase64Run(run) {
   if (core.length % 4 === 1) core = core.slice(0, -1); // a trailing stray character
   if (core.length < OBFUSCATION_LIMITS.minBase64Chars) return null;
   // Node's base64 decoder accepts both alphabets, even mixed; so do the tools that read it.
+  // Probe a short prefix first (12 bytes), then a longer one, before decoding the whole run.
+  if (!probeLooksLikeText(Buffer.from(core.slice(0, 16), "base64"))) return null;
   if (core.length > BASE64_PROBE_CHARS && !probeLooksLikeText(Buffer.from(core.slice(0, BASE64_PROBE_CHARS), "base64"))) {
     return null;
   }
@@ -434,11 +443,13 @@ function decodePercentRun(run, formPlus) {
 function encodedRuns(text) {
   const out = [];
   base64AndHexRuns(text, out);
-  separatedHexRuns(text, out);
   // The other finders only run when their marker is present at all.
+  const dumps = [];
+  if (text.includes("\n")) hexDumpRuns(text, dumps);
+  separatedHexRuns(text, out, dumps);
+  for (const d of dumps) out.push(d);
   if (text.includes("\\x")) hexEscapeRuns(text, out);
   if (text.includes("%")) percentRuns(text, out);
-  if (text.includes("\n")) hexDumpRuns(text, out);
   return out;
 }
 
@@ -821,3 +832,7 @@ export function reverseString(text) {
   for (let i = text.length - 1; i >= 0; i--) out += text[i];
   return out;
 }
+
+// Warm the Unicode property regex and ICU normalization data at load time: their first use
+// costs tens of milliseconds, which would otherwise land on the first frame that needs them.
+for (const cp of [0x200b, 0x3164, 0x0301, 0x20e3, 0xff41, 0x0430, 0x00a0, 0x1d400]) classOf(cp);

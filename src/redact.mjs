@@ -697,6 +697,12 @@ function acceptMatch(rule, match, secretVal, normalized) {
 // Same-length mask for matches already taken in a view, so later rules cannot match them again
 // and offsets stay valid. A control character: not a word, token or whitespace character.
 const VIEW_MASK = "\u0001";
+// Decoded views shorter than this cannot hold a built-in secret (the shortest match is a
+// credential URI such as `amqp://:x@h`, 11 characters), so they are not scanned. With custom
+// rules, whose minimum length is unknown, the decoder's own minimum applies.
+const MIN_SECRET_VIEW_CHARS = 11;
+const DECODED_VIEW_SEPARATOR = "\n\u0000\n";
+
 // Boundary placed around a split-secret window: a space, which every token class excludes and
 // every keyed rule accepts before a key name, so a match neither runs past it nor is blocked by it.
 const WINDOW_EDGE = " ";
@@ -819,10 +825,30 @@ function obfuscationPrepass(text, normalized) {
 
   if (secretRules.length > 0) {
     // 1. Encoded runs (base64, base64url, hex, \x, percent), nested up to maxDecodeDepth.
-    for (const seg of decodedViews(text, { budget: normalized.decodeBudget })) {
-      const encoded = text.slice(seg.start, seg.end);
-      for (const hit of matchRulesInView(seg.text, secretRules, normalized)) {
-        if (encoded.includes(hit.secretVal)) continue; // not hidden by the encoding
+    // All decoded views go through one rule scan, joined by a separator no rule can match
+    // across (a line break stops every token class; \0 is in no key, prefix or token), so many
+    // small views (hex dump lines, wrapped blocks) cost one pass instead of one per view.
+    const minView = normalized.hasCustomRules ? 0 : MIN_SECRET_VIEW_CHARS;
+    const segs = decodedViews(text, { budget: normalized.decodeBudget }).filter((seg) => seg.text.length >= minView);
+    if (segs.length > 0) {
+      const offsets = [];
+      let joined = "";
+      for (const seg of segs) {
+        if (joined) joined += DECODED_VIEW_SEPARATOR;
+        offsets.push(joined.length);
+        joined += seg.text;
+      }
+      for (const hit of matchRulesInView(joined, secretRules, normalized)) {
+        let lo = 0;
+        let hi = offsets.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (offsets[mid] <= hit.matchStart) lo = mid;
+          else hi = mid - 1;
+        }
+        const seg = segs[lo];
+        if (hit.matchEnd > offsets[lo] + seg.text.length) continue; // never across views
+        if (text.slice(seg.start, seg.end).includes(hit.secretVal)) continue; // not hidden
         take(hit.rule, hit.secretVal, seg.start, seg.end, seg.chain);
       }
     }
