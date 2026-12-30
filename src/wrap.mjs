@@ -1,10 +1,18 @@
 /**
  * Safe, idempotent `mcp-guard wrap` / `unwrap` config transformer for
  * Cursor (.cursor/mcp.json), Claude Desktop (claude_desktop_config.json),
- * Claude Code (.mcp.json), and VS Code (.vscode/mcp.json).
+ * Claude Code (.mcp.json, and ~/.claude.json top-level and per-project `mcpServers`),
+ * VS Code (.vscode/mcp.json and the user-level mcp.json), and Windsurf.
+ *
+ * Files are read as JSONC (comments, trailing commas). A file with comments is written by
+ * editing only the changed `command` / `args` values in place, so the comments survive; the
+ * edited text is re-parsed and must equal the intended config, otherwise the write is refused
+ * unless `force` is set (then the file is re-serialized and its comments are lost).
  */
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { redactText } from "./redact.mjs";
+import { applyTextEdits, findMember, parseJsonc, parseJsoncTree } from "./jsonc.mjs";
 
 const PKG_VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8")
@@ -13,17 +21,76 @@ const PKG_VERSION = JSON.parse(
 const DEFAULT_WRAPPER_CMD = "npx";
 const DEFAULT_WRAPPER_ARGS = ["-y", `@4sails/mcp-guard@${PKG_VERSION}`];
 
-function findServersKey(config) {
-  if (!config || typeof config !== "object" || Array.isArray(config)) {
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+/**
+ * Lists every MCP server map in a client config: the top-level `mcpServers` (or VS Code's
+ * `servers`) and, for Claude Code's `~/.claude.json`, each `projects[<path>].mcpServers`
+ * (where `claude mcp add` writes by default). Each entry is
+ * `{ path: string[], project: string | null, servers: object }`.
+ * Shared by `doctor`, `setup` and `wrap` so all three see the same servers.
+ */
+export function listServerMaps(config) {
+  if (!isPlainObject(config)) {
     throw new Error("Invalid MCP config: root must be a JSON object.");
   }
-  if (config.mcpServers && typeof config.mcpServers === "object" && !Array.isArray(config.mcpServers)) {
-    return "mcpServers";
+  const maps = [];
+  if (isPlainObject(config.mcpServers)) {
+    maps.push({ path: ["mcpServers"], project: null, servers: config.mcpServers });
+  } else if (isPlainObject(config.servers)) {
+    maps.push({ path: ["servers"], project: null, servers: config.servers });
   }
-  if (config.servers && typeof config.servers === "object" && !Array.isArray(config.servers)) {
-    return "servers";
+  if (isPlainObject(config.projects)) {
+    for (const [projectPath, project] of Object.entries(config.projects)) {
+      if (isPlainObject(project) && isPlainObject(project.mcpServers)) {
+        maps.push({ path: ["projects", projectPath, "mcpServers"], project: projectPath, servers: project.mcpServers });
+      }
+    }
   }
-  throw new Error('Invalid MCP config: expected a top-level "mcpServers" or "servers" object.');
+  return maps;
+}
+
+function serverLabel(name, map) {
+  return map.project === null ? name : `${name} (project ${map.project})`;
+}
+
+function requireServerMaps(config) {
+  const maps = listServerMaps(config);
+  if (maps.length === 0) {
+    throw new Error('Invalid MCP config: expected a top-level "mcpServers" or "servers" object.');
+  }
+  return maps;
+}
+
+/** Returns a copy of `config` with the value at `path` replaced (copies only along the path). */
+function setAtPath(config, path, value) {
+  if (path.length === 0) return value;
+  const [head, ...rest] = path;
+  return { ...config, [head]: setAtPath(config[head], rest, value) };
+}
+
+function transformServerMaps(config, options, visit) {
+  const { servers = null } = options;
+  const maps = requireServerMaps(config);
+  const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
+  let next = config;
+  const changedEntries = [];
+  for (const map of maps) {
+    const nextServers = {};
+    for (const [name, entry] of Object.entries(map.servers)) {
+      if (filterSet && !filterSet.has(name)) {
+        nextServers[name] = entry;
+        continue;
+      }
+      const replaced = visit(name, entry, serverLabel(name, map));
+      nextServers[name] = replaced ?? entry;
+      if (replaced) changedEntries.push({ path: [...map.path, name], entry: replaced });
+    }
+    next = setAtPath(next, map.path, nextServers);
+  }
+  return { config: next, serversKey: maps[0].path[maps[0].path.length - 1], changedEntries };
 }
 
 /**
@@ -71,45 +138,32 @@ export function wrapMcpConfig(config, options = {}) {
     servers = null,
   } = options;
 
-  const serversKey = findServersKey(config);
-  const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
-
   const wrapped = [];
   const alreadyWrapped = [];
   const skipped = [];
-  const nextServers = {};
 
-  for (const [name, entry] of Object.entries(config[serversKey])) {
-    if (filterSet && !filterSet.has(name)) {
-      nextServers[name] = entry;
-      continue;
-    }
+  const out = transformServerMaps(config, { servers }, (name, entry, label) => {
     if (!entry || typeof entry !== "object" || typeof entry.command !== "string") {
-      skipped.push({ name, reason: "non_stdio_server" });
-      nextServers[name] = entry;
-      continue;
+      skipped.push({ name: label, reason: "non_stdio_server" });
+      return null;
     }
     if (isWrappedServer(entry)) {
-      alreadyWrapped.push(name);
-      nextServers[name] = entry;
-      continue;
+      alreadyWrapped.push(label);
+      return null;
     }
-
     const origArgs = Array.isArray(entry.args) ? entry.args : [];
-    nextServers[name] = {
+    wrapped.push(label);
+    return {
       ...entry,
       command: wrapperCommand,
       args: [...wrapperArgs, "proxy", ...proxyFlags, "--", entry.command, ...origArgs],
     };
-    wrapped.push(name);
-  }
+  });
 
   return {
-    config: {
-      ...config,
-      [serversKey]: nextServers,
-    },
-    serversKey,
+    config: out.config,
+    serversKey: out.serversKey,
+    changedEntries: out.changedEntries,
     wrapped,
     alreadyWrapped,
     skipped,
@@ -122,47 +176,32 @@ export function wrapMcpConfig(config, options = {}) {
  */
 export function unwrapMcpConfig(config, options = {}) {
   const { servers = null } = options;
-  const serversKey = findServersKey(config);
-  const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
-
   const unwrapped = [];
   const notWrapped = [];
   const skipped = [];
-  const nextServers = {};
 
-  for (const [name, entry] of Object.entries(config[serversKey])) {
-    if (filterSet && !filterSet.has(name)) {
-      nextServers[name] = entry;
-      continue;
-    }
+  const out = transformServerMaps(config, { servers }, (name, entry, label) => {
     if (!entry || typeof entry !== "object" || typeof entry.command !== "string") {
-      skipped.push({ name, reason: "non_stdio_server" });
-      nextServers[name] = entry;
-      continue;
+      skipped.push({ name: label, reason: "non_stdio_server" });
+      return null;
     }
     if (!isWrappedServer(entry)) {
-      notWrapped.push(name);
-      nextServers[name] = entry;
-      continue;
+      notWrapped.push(label);
+      return null;
     }
-
     const sepIdx = entry.args.indexOf("--");
-    const origCmd = entry.args[sepIdx + 1];
-    const origArgs = entry.args.slice(sepIdx + 2);
-    nextServers[name] = {
+    unwrapped.push(label);
+    return {
       ...entry,
-      command: origCmd,
-      args: origArgs,
+      command: entry.args[sepIdx + 1],
+      args: entry.args.slice(sepIdx + 2),
     };
-    unwrapped.push(name);
-  }
+  });
 
   return {
-    config: {
-      ...config,
-      [serversKey]: nextServers,
-    },
-    serversKey,
+    config: out.config,
+    serversKey: out.serversKey,
+    changedEntries: out.changedEntries,
     unwrapped,
     notWrapped,
     skipped,
@@ -237,12 +276,10 @@ function chooseBackupPath(filePath) {
 
 const ENV_PLACEHOLDER_RE = /^\$\{[^}]+\}$/;
 
-function maskConfigSecretsForDiff(config, serversKey) {
-  const servers = config[serversKey];
-  if (!servers || typeof servers !== "object") return config;
+function maskEnvValues(servers) {
   const maskedServers = {};
   for (const [name, entry] of Object.entries(servers)) {
-    if (entry && typeof entry === "object" && entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+    if (entry && typeof entry === "object" && isPlainObject(entry.env)) {
       const maskedEnv = {};
       for (const [k, v] of Object.entries(entry.env)) {
         if (typeof v === "string" && v.length > 0 && !ENV_PLACEHOLDER_RE.test(v.trim())) {
@@ -256,7 +293,58 @@ function maskConfigSecretsForDiff(config, serversKey) {
       maskedServers[name] = entry;
     }
   }
-  return { ...config, [serversKey]: maskedServers };
+  return maskedServers;
+}
+
+function maskConfigSecretsForDiff(config) {
+  let masked = config;
+  for (const map of listServerMaps(config)) {
+    masked = setAtPath(masked, map.path, maskEnvValues(map.servers));
+  }
+  return masked;
+}
+
+/**
+ * Rewrites only the changed servers' `command` and `args` values inside the original JSONC
+ * text, keeping comments and formatting everywhere else. Returns the new text, or `null` when
+ * the edit cannot be proven correct (the caller then refuses or, with `force`, re-serializes).
+ */
+function editJsoncPreservingComments(rawText, changedEntries, expectedConfig) {
+  let tree;
+  try {
+    tree = parseJsoncTree(rawText);
+  } catch {
+    return null;
+  }
+  const edits = [];
+  for (const { path, entry } of changedEntries) {
+    let node = tree;
+    for (const key of path) {
+      const member = findMember(node, key);
+      if (!member) return null;
+      node = member.value;
+    }
+    if (node.type !== "object") return null;
+    const cmd = findMember(node, "command");
+    if (!cmd) return null;
+    edits.push({ start: cmd.value.start, end: cmd.value.end, text: JSON.stringify(entry.command) });
+    const argsText = `[${entry.args.map((a) => JSON.stringify(a)).join(", ")}]`;
+    const args = findMember(node, "args");
+    if (args) {
+      edits.push({ start: args.value.start, end: args.value.end, text: argsText });
+    } else {
+      edits.push({ start: cmd.value.end, end: cmd.value.end, text: `, "args": ${argsText}` });
+    }
+  }
+  let edited;
+  try {
+    edited = applyTextEdits(rawText, edits);
+    // Proof: the edited text must parse to exactly the config we meant to write.
+    if (!isDeepStrictEqual(parseJsonc(edited).value, expectedConfig)) return null;
+  } catch {
+    return null;
+  }
+  return edited;
 }
 
 function writeFileAtomically(filePath, content) {
@@ -281,11 +369,18 @@ function writeFileAtomically(filePath, content) {
  * in the returned `diff` string without mutating the actual written config.
  */
 export function applyMcpConfigTransform(filePath, mode, options = {}) {
-  const { apply = false, maskSecrets = true, ...transformOpts } = options;
+  const {
+    apply = false,
+    maskSecrets = true,
+    force = false,
+    preserveComments = true,
+    ...transformOpts
+  } = options;
   const rawBefore = readFileSync(filePath, "utf8");
   let parsed;
+  let hasComments;
   try {
-    parsed = JSON.parse(rawBefore);
+    ({ value: parsed, hasComments } = parseJsonc(rawBefore));
   } catch (err) {
     throw new Error(`Invalid JSON in ${filePath}: ${err.message}`);
   }
@@ -300,8 +395,8 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   let diffBeforeText;
   let diffAfterText;
   if (maskSecrets) {
-    const maskedBefore = maskConfigSecretsForDiff(parsed, result.serversKey);
-    const maskedAfter = maskConfigSecretsForDiff(result.config, result.serversKey);
+    const maskedBefore = maskConfigSecretsForDiff(parsed);
+    const maskedAfter = maskConfigSecretsForDiff(result.config);
     diffBeforeText = redactText(`${JSON.stringify(maskedBefore, null, 2)}\n`, { redactPii: false }).text;
     diffAfterText = redactText(`${JSON.stringify(maskedAfter, null, 2)}\n`, { redactPii: false }).text;
   } else {
@@ -310,15 +405,41 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   }
   const diff = formatJsonDiff(diffBeforeText, diffAfterText, filePath);
 
+  // Files with comments: edit in place so the comments survive; never drop them silently.
+  let textToWrite = formattedAfter;
+  let commentsPreserved = null;
+  if (hasComments && result.changed) {
+    const edited = preserveComments
+      ? editJsoncPreservingComments(rawBefore, result.changedEntries, result.config)
+      : null;
+    if (edited !== null) {
+      textToWrite = edited;
+      commentsPreserved = true;
+    } else if (force) {
+      commentsPreserved = false;
+    } else if (apply) {
+      const err = new Error(
+        `${filePath} contains comments that mcp-guard could not keep while rewriting it. ` +
+          "Nothing was written. Re-run with --force to rewrite it without comments (the .bak keeps the original)."
+      );
+      err.code = "JSONC_COMMENTS_WOULD_BE_LOST";
+      throw err;
+    } else {
+      commentsPreserved = false;
+    }
+  }
+
   let backupPath = null;
   if (apply && result.changed) {
     backupPath = chooseBackupPath(filePath);
     copyFileSync(filePath, backupPath);
-    writeFileAtomically(filePath, formattedAfter);
+    writeFileAtomically(filePath, textToWrite);
   }
 
   return {
     ...result,
+    hasComments,
+    commentsPreserved,
     applied: Boolean(apply && result.changed),
     backupPath,
     diff,

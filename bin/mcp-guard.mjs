@@ -103,10 +103,12 @@ Runtime & CI Commands:
                  [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
                  [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
                  [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                 [--block-injections] [--no-taint]
+                 [--block-injections] [--no-taint] [--force]
       Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
+      Reads JSONC (comments, trailing commas) and keeps comments; --force rewrites a commented file
+      without them if they cannot be kept. With --auto, a file that fails is reported and skipped.
 
-  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2]
+  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2] [--force]
       Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
 
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
@@ -246,11 +248,12 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--force",
     ]),
   },
   unwrap: {
     value: new Set(["--server"]),
-    bool: new Set(["--auto", "--dry-run", "--apply"]),
+    bool: new Set(["--auto", "--dry-run", "--apply", "--force"]),
   },
   init: {
     value: new Set(["--preset"]),
@@ -719,7 +722,7 @@ if (cmd === "wrap" || cmd === "unwrap") {
   const apply = wrapArgs.includes("--apply");
   const servers = parseCommaSeparatedFlags(wrapArgs, "--server");
 
-  const transformOpts = { apply, servers };
+  const transformOpts = { apply, servers, force: wrapArgs.includes("--force") };
   if (cmd === "wrap") {
     const proxyFlags = [];
     const allowDomains = parseCommaSeparatedFlags(wrapArgs, "--allow-domain", { lowerCase: true });
@@ -759,13 +762,22 @@ if (cmd === "wrap" || cmd === "unwrap") {
     }
   }
 
-  try {
+  {
     let anyChanged = false;
+    const failures = [];
     for (const filePath of targetPaths) {
       if (targetPaths.length > 1) {
         console.log(`\n=== ${filePath} ===`);
       }
-      const res = applyMcpConfigTransform(filePath, cmd, transformOpts);
+      let res;
+      try {
+        res = applyMcpConfigTransform(filePath, cmd, transformOpts);
+      } catch (err) {
+        // One broken file must not stop the others from being processed (or reported).
+        failures.push(filePath);
+        console.error(`Error: ${err?.message || err}`);
+        continue;
+      }
       if (res.changed) anyChanged = true;
       if (res.diff) {
         process.stdout.write(res.diff);
@@ -779,19 +791,32 @@ if (cmd === "wrap" || cmd === "unwrap") {
           `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
         );
       }
+      if (res.commentsPreserved === true) {
+        console.log("Comments in this file are kept (only the changed command/args values are rewritten).");
+      } else if (res.commentsPreserved === false) {
+        console.log(
+          apply
+            ? "Warning: --force rewrote this file without its comments (the .bak keeps the original)."
+            : "Note: this file has comments that could not be kept; --apply will refuse unless you add --force."
+        );
+      }
       if (res.applied) {
         console.log(`Updated ${filePath} (backup saved to ${res.backupPath})`);
       }
     }
     if (!apply && anyChanged) {
       console.log("Dry run only — re-run with --apply to write changes (creates .bak backup).");
-    } else if (!anyChanged) {
+    } else if (!anyChanged && failures.length === 0) {
       console.log("No changes needed.");
     }
+    if (failures.length > 0) {
+      console.error(
+        `\n${failures.length} of ${targetPaths.length} config file(s) could not be processed and were left unchanged:`
+      );
+      for (const f of failures) console.error(`  - ${f}`);
+      process.exit(2);
+    }
     process.exit(0);
-  } catch (err) {
-    console.error(`Error: ${err?.message || err}`);
-    process.exit(2);
   }
 }
 

@@ -56,15 +56,25 @@ npx -y @4sails/mcp-guard ui --policy ./mcp-guard.json --audit-log ./mcp-audit.js
 
 ## 5. Client-Specific Config Paths
 
-`mcp-guard doctor` and `wrap --auto` check these locations automatically:
+`mcp-guard doctor`, `setup` and `wrap --auto` check these locations automatically:
 
 | Client | Scope | Path |
 | --- | --- | --- |
 | **Cursor** | Project / Global | `.cursor/mcp.json`, `~/.cursor/mcp.json` |
-| **Claude Code** | Project / Global | `.mcp.json`, `~/.claude.json` (when `mcpServers` is present) |
+| **Claude Code** | Project / Global | `.mcp.json`, `~/.claude.json`: both the top-level `mcpServers` (user scope) and every `projects["<path>"].mcpServers` (local scope, where `claude mcp add` writes by default) |
 | **Claude Desktop** | Global | macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`<br>Windows: `%APPDATA%\Claude\claude_desktop_config.json`<br>Linux: `~/.config/Claude/claude_desktop_config.json` |
-| **VS Code** | Project | `.vscode/mcp.json` (uses top-level `"servers"`) |
+| **VS Code** | Project / Global | `.vscode/mcp.json`; user-level: macOS `~/Library/Application Support/Code/User/mcp.json`, Windows `%APPDATA%\Code\User\mcp.json`, Linux `~/.config/Code/User/mcp.json` (top-level `"servers"`) |
 | **Windsurf** | Global | `~/.codeium/windsurf/mcp_config.json` |
+
+Configs are read as JSONC, so `//` and `/* */` comments and trailing commas (which VS Code allows)
+are fine. When `wrap`/`unwrap` change a file that has comments, only the affected `command` and
+`args` values are rewritten in place and every comment stays. If that ever cannot be done safely,
+the file is left untouched with an error; `--force` rewrites it without comments (the `.bak`
+keeps the original). With `--auto`, a file that cannot be read or written is reported and
+skipped, the other files are still processed, and the exit code is `2`.
+
+Claude Code rewrites `~/.claude.json` while it runs, so quit Claude Code before wrapping or
+unwrapping that file.
 
 ## Next Steps
 

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`wrap --auto` aborted on a VS Code `.vscode/mcp.json` with comments and skipped every later config (`src/jsonc.mjs`, `src/wrap.mjs`, `bin/mcp-guard.mjs`):** configs are now read as JSONC (`//` and `/* */` comments, trailing commas). Files with comments are written by editing only the changed `command`/`args` values in place, so comments and layout survive; the edited text is re-parsed and must equal the intended config, otherwise the file is left untouched unless `--force` is given. With `--auto`, each file that fails is reported, the remaining files are still processed, and the exit code is `2`.
+- **`setup` silently left out configs it could not parse (`src/setup.mjs`):** they are now listed as `SKIPPED` with the reason, and a failure on one file no longer stops the others.
+- **Discovery missed Claude Code's per-project servers and VS Code's user-level config (`src/doctor.mjs`, `src/wrap.mjs`):** `doctor`, `setup` and `wrap --auto` now see `projects["<path>"].mcpServers` in `~/.claude.json` (where `claude mcp add` writes by default) and VS Code's user `mcp.json` (`~/.config/Code/User/`, `~/Library/Application Support/Code/User/`, `%APPDATA%\Code\User\`).
+
+### Added
+- **`wrap --force` / `unwrap --force`:** rewrite a commented config without its comments when they cannot be kept. `applyMcpConfigTransform()` results carry `hasComments` and `commentsPreserved`; `runSetupWizard()` results carry `failedFiles`.
+
 ## [1.1.2] - 2026-12-30
 
 ### Fixed
