@@ -515,111 +515,200 @@ function truncate(s, max) {
 // ---------------------------------------------------------------------------------------------
 // JSON paths are built from object keys, and keys are attacker-controlled text: an injection
 // phrase used as a key, markdown link syntax that GitHub renders in message.text, bidi overrides
-// that reorder what a reviewer sees. Every path written to SARIF goes through safePath().
+// that reorder what a reviewer sees. Every path written to SARIF goes through renderPath().
 
-// Path tokens we write ourselves and keep as they are: array indices, redaction and key
-// placeholders, PII pseudonyms.
-const PATH_TOKEN_RE = /\[\d+\]|\[(?:REDACTED|KEY):[A-Z0-9_]+\]|\[[A-Z]+_\d+\]/g;
-// Characters that hide or reorder text: C0/C1 controls, soft hyphen, Arabic letter mark,
-// Mongolian vowel separator, zero-width and directional marks, line/paragraph separators,
-// bidi embeddings/overrides/isolates, word joiners, BOM, Unicode tags, lone surrogates.
-const UNSAFE_CHAR_RE =
-  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\u{E0000}-\u{E007F}\u{D800}-\u{DFFF}]/gu;
+// Tokens the redactor writes into paths in place of a key (redacted keys, PII pseudonyms) and
+// array indices. They keep their brackets only where the path cannot be traced in the source;
+// a source key spelled like one ("[REDACTED:X]", "[KEY:X]") is key text and is neutralised.
+const PATH_TOKEN_RE = /\[\d+\]|\[REDACTED:[A-Z0-9_]+\]|\[[A-Z]+_\d+\]/g;
+// Characters that hide or reorder text: controls (Cc), format characters (Cf: bidi controls and
+// isolates, zero-width, soft hyphen, BOM, tags, U+FFF9…), every default-ignorable code point
+// (variation selectors, fillers such as U+3164), line/paragraph separators, lone surrogates.
+const UNSAFE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Cs}]/gu;
 
+/** Key text made safe to show: no brackets, no `<` (so it cannot fake a `<U+XXXX>`), no hidden characters. */
 function neutraliseText(text) {
   return text
-    .replace(UNSAFE_CHAR_RE, (ch) => `<U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`)
+    .replace(/</g, "\uFF1C")
     .replace(/\[/g, "\uFF3B")
-    .replace(/\]/g, "\uFF3D");
+    .replace(/\]/g, "\uFF3D")
+    .replace(UNSAFE_CHAR_RE, (ch) => `<U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-/** A JSON path that is safe to show: key text cannot form links, hide or reorder characters. */
-function safePath(path) {
+/** Untraceable path text: redactor tokens and indices keep their brackets, the rest is neutralised. */
+function neutraliseOpaque(text) {
   let out = "";
   let last = 0;
   PATH_TOKEN_RE.lastIndex = 0;
   let m;
-  while ((m = PATH_TOKEN_RE.exec(path)) !== null) {
-    out += neutraliseText(path.slice(last, m.index)) + m[0];
+  while ((m = PATH_TOKEN_RE.exec(text)) !== null) {
+    out += neutraliseText(text.slice(last, m.index)) + m[0];
     last = m.index + m[0].length;
   }
-  out += neutraliseText(path.slice(last));
-  // `[text](target)` is a link in GitHub's rendering of message text; our own tokens end in `]`.
-  return out.replace(/\]\(/g, "] (");
+  return out + neutraliseText(text.slice(last));
 }
 
+// Key candidates tried per path segment: keys may contain "." and "[", so a segment ends at one
+// of the next boundaries; past this many, the rest of the path is treated as untraceable.
+const MAX_SEGMENT_CANDIDATES = 32;
+// Boundaries checked for injection-key rewrites in an untraceable remainder.
+const MAX_OPAQUE_BOUNDARIES = 64;
+
 /**
- * Index of the first character of the last segment of `path` in `root` (the parsed document),
- * or -1. Keys may contain "." and "[", so segments are resolved against the actual keys,
- * longest match first.
+ * Splits `path` into the segments of the parsed document `root`: `{ s, e, kind }` with kind
+ * "key" (an actual key, from `s` to `e`) or "index" (`[n]`), plus `rest`, where an untraceable
+ * remainder starts (a redacted key, or no source). Keys are looked up directly (longest match
+ * among the next boundaries), never by listing an object's keys, so the cost per path is
+ * linear in its length.
  */
-function lastSegmentStart(root, path) {
+function resolveSegments(root, path, budget) {
+  const segs = [];
+  if (root === undefined) return { segs, rest: 0, exhausted: false };
   let node = root;
   let pos = 0;
-  let segStart = 0;
-  for (let steps = 0; steps < 512 && pos < path.length; steps++) {
+  const len = path.length;
+  while (pos < len) {
     if (Array.isArray(node)) {
       const m = /^\[(\d+)\]/.exec(path.slice(pos, pos + 24));
-      if (!m) return -1;
-      segStart = pos;
+      if (!m) break;
+      segs.push({ s: pos, e: pos + m[0].length, kind: "index" });
       node = node[Number(m[1])];
       pos += m[0].length;
       continue;
     }
-    if (!node || typeof node !== "object") return -1;
+    if (!node || typeof node !== "object") break;
     const from = pos === 0 ? 0 : path[pos] === "." ? pos + 1 : -1;
-    if (from < 0) return -1;
-    let best = null;
-    for (const k of Object.keys(node)) {
-      if (k.length <= (best?.length ?? -1) || !path.startsWith(k, from)) continue;
-      const after = path[from + k.length];
-      if (after === undefined || after === "." || after === "[") best = k;
+    if (from < 0) break;
+    const candidates = [];
+    let q = from;
+    for (; q <= len && candidates.length < MAX_SEGMENT_CANDIDATES; q++) {
+      const c = path[q];
+      if (q === len || c === "." || c === "[") candidates.push(q);
     }
-    if (best === null) return -1;
-    segStart = from;
-    node = node[best];
-    pos = from + best.length;
+    budget.remaining -= q - from;
+    let end = -1;
+    for (let k = candidates.length - 1; k >= 0; k--) {
+      budget.remaining -= candidates[k] - from;
+      if (Object.prototype.hasOwnProperty.call(node, path.slice(from, candidates[k]))) {
+        end = candidates[k];
+        break;
+      }
+    }
+    if (budget.remaining < 0) return { segs, rest: pos, exhausted: true };
+    if (end < 0) break;
+    segs.push({ s: from, e: end, kind: "key" });
+    node = node[path.slice(from, end)];
+    pos = end;
   }
-  return pos === path.length ? segStart : -1;
+  return { segs, rest: pos, exhausted: false };
 }
 
 /**
- * Path rewrites for keys that matched a prompt-injection rule: the key becomes
- * `[KEY:<RULE>]`, in that alert's path and in the path of everything below the key.
+ * Context for one scanned document: the parsed source, and for every key that matched a
+ * prompt-injection rule its path and where its own segment starts (-1: untraceable, so the
+ * whole path up to it is replaced). Built once per document; lookups are by exact path.
  */
-function injectionKeyRewrites(alerts, source) {
-  const keyAlerts = alerts.filter((a) => a.inKey && typeof a.path === "string" && a.path);
-  if (keyAlerts.length === 0) return [];
+function pathContext(alerts, source, needSource) {
   let root;
-  if (typeof source === "string") {
+  if (needSource && typeof source === "string") {
     try {
       root = JSON.parse(source);
     } catch {
       root = undefined;
     }
   }
+  // Work budget for resolving and rendering this document's paths: keys can be long and paths
+  // deep, so many findings under a deep long-key structure would otherwise cost
+  // findings x path length. Past it, paths fail closed (see renderPath).
+  const budget = { remaining: 4 * (typeof source === "string" ? source.length : 0) + 1_000_000 };
   const rewrites = new Map();
-  for (const a of keyAlerts) {
-    if (rewrites.has(a.path)) continue;
-    const start = root === undefined ? -1 : lastSegmentStart(root, a.path);
-    const placeholder = `[KEY:${a.ruleId}]`;
-    // Unresolvable (e.g. the key was itself redacted first): drop the whole path.
-    rewrites.set(a.path, start <= 0 ? placeholder : `${a.path.slice(0, start)}${placeholder}`);
+  for (const a of alerts) {
+    if (!a.inKey || typeof a.path !== "string" || !a.path || rewrites.has(a.path)) continue;
+    const { segs, rest } = resolveSegments(root, a.path, budget);
+    const last = segs[segs.length - 1];
+    const start = rest === a.path.length && last && last.kind === "key" && last.e === a.path.length ? last.s : -1;
+    rewrites.set(a.path, { start, rule: a.ruleId });
   }
-  // Longest first, so a rewrite below an injection key keeps that ancestor's raw prefix for
-  // the shorter rewrite to replace next.
-  return [...rewrites].sort((x, y) => y[0].length - x[0].length);
+  const lengths = new Set([...rewrites.keys()].map((k) => k.length));
+  return { root, rewrites, lengths, budget };
 }
 
-function applyRewrites(path, rewrites) {
-  let out = path;
-  for (const [from, to] of rewrites) {
-    if (out === from) out = to;
-    else if (out.startsWith(from) && (out[from.length] === "." || out[from.length] === "[")) {
-      out = to + out.slice(from.length);
+const PATH_OMITTED = "[PATH OMITTED]";
+
+/**
+ * The JSON path as shown in SARIF: injection keys become `[KEY:<RULE>]` (also below them), source
+ * keys are neutralised (no link syntax, no `<`, no hidden characters, no placeholder look-alikes),
+ * redactor tokens in untraceable parts keep their brackets.
+ */
+function renderPath(path, ctx) {
+  if (!path) return "";
+  // Fail closed once the work budget is spent: with injection keys in the document the path
+  // could hide one, so it is omitted; otherwise every bracket and hidden character is neutralised.
+  const omitted = () =>
+    ctx.rewrites.size > 0 ? PATH_OMITTED : neutraliseText(truncate(path, MAX_LOGICAL_PATH_CHARS));
+  ctx.budget.remaining -= Math.min(path.length, 4 * MAX_LOGICAL_PATH_CHARS);
+  if (ctx.budget.remaining < 0) return omitted();
+  const { segs, rest, exhausted } = resolveSegments(ctx.root, path, ctx.budget);
+  if (exhausted) return omitted();
+  // Runs covering the whole path, each rendered by its kind.
+  const runs = [];
+  let at = 0;
+  for (const g of segs) {
+    if (g.s > at) runs.push({ s: at, e: g.s, kind: "sep" }); // the "." before a key
+    runs.push(g);
+    at = g.e;
+  }
+  if (rest < path.length) runs.push({ s: rest, e: path.length, kind: "opaque" });
+
+  // Injection-key rewrites at segment ends (and at boundaries of an untraceable remainder).
+  const intervals = [];
+  if (ctx.rewrites.size > 0) {
+    const ends = segs.filter((g) => g.kind === "key").map((g) => g.e);
+    let found = 0;
+    for (let q = rest + 1; q <= path.length && found < MAX_OPAQUE_BOUNDARIES; q++) {
+      if (q === path.length || path[q] === "." || path[q] === "[") {
+        ends.push(q);
+        found++;
+      }
+    }
+    for (const b of ends) {
+      if (!ctx.lengths.has(b)) continue;
+      ctx.budget.remaining -= b;
+      if (ctx.budget.remaining < 0) return omitted();
+      const r = ctx.rewrites.get(path.slice(0, b));
+      if (!r) continue;
+      const iv = { s: r.start < 0 ? 0 : r.start, e: b, rule: r.rule };
+      while (intervals.length > 0 && iv.s < intervals[intervals.length - 1].e) {
+        iv.s = Math.min(iv.s, intervals.pop().s); // an untraceable rewrite swallows earlier ones
+      }
+      intervals.push(iv);
     }
   }
-  return out;
+
+  // Only the first MAX_LOGICAL_PATH_CHARS of the result are ever written out.
+  const limit = MAX_LOGICAL_PATH_CHARS + 1;
+  const renderRange = (x, y) => {
+    let out = "";
+    for (const r of runs) {
+      if (out.length > limit) break;
+      const a = Math.max(x, r.s);
+      const b = Math.min(y, r.e);
+      if (b <= a) continue;
+      const text = path.slice(a, Math.min(b, a + limit));
+      out += r.kind === "key" ? neutraliseText(text) : r.kind === "opaque" ? neutraliseOpaque(text) : text;
+    }
+    return out;
+  };
+  let out = "";
+  let pos = 0;
+  for (const iv of intervals) {
+    if (out.length > limit) break;
+    out += renderRange(pos, iv.s) + `[KEY:${iv.rule}]`;
+    pos = iv.e;
+  }
+  if (out.length <= limit) out += renderRange(pos, path.length);
+  // `[text](target)` is a link in GitHub's rendering of message text; our own tokens end in `]`.
+  return out.replace(/\]\(/g, "] (");
 }
 
 function describePath(path) {
@@ -681,8 +770,8 @@ export function buildSarifLog(scans = [], options = {}) {
     }
     if (items.length === 0) continue;
 
-    const rewrites = injectionKeyRewrites(report.injectionAlerts ?? [], source);
-    for (const it of items) it.shownPath = safePath(applyRewrites(it.path, rewrites));
+    const ctx = pathContext(report.injectionAlerts ?? [], source, items.some((it) => it.path));
+    for (const it of items) it.shownPath = renderPath(it.path, ctx);
 
     let trie = null;
     let starts = null;
