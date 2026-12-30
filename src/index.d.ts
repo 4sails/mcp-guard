@@ -411,6 +411,14 @@ export interface UnwrapConfigResult {
 export interface ApplyWrapOptions extends WrapConfigOptions {
   apply?: boolean;
   maskSecrets?: boolean;
+  /**
+   * Folders a symlinked config may point into (default: the config's own folder and the
+   * user's home). A link leading elsewhere is refused on `apply` (`code ===
+   * "SYMLINK_OUTSIDE_ROOT"`) unless `followLinks` is set.
+   */
+  linkRoots?: string[] | null;
+  /** Write through a symlink even when its target is outside `linkRoots`. Default `false`. */
+  followLinks?: boolean;
 }
 
 export interface ApplyWrapResult {
@@ -423,6 +431,10 @@ export interface ApplyWrapResult {
   skipped: WrapSkippedServer[];
   changed: boolean;
   applied: boolean;
+  /** The real file behind a symlinked config path, or `null` when the path is not a link. */
+  realPath: string | null;
+  /** `true` when the symlink target lies outside `linkRoots`. */
+  linkOutsideRoots: boolean;
   backupPath: string | null;
   diff: string;
 }

@@ -9,6 +9,7 @@ import {
   fchmodSync,
   fchownSync,
   fsyncSync,
+  lstatSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -17,6 +18,8 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { redactText } from "./redact.mjs";
 
 const PKG_VERSION = JSON.parse(
@@ -241,9 +244,19 @@ export function formatJsonDiff(beforeText, afterText, label = "mcp.json") {
   return `${lines.join("\n")}\n`;
 }
 
+function pathExistsNoFollow(p) {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function chooseBackupPath(filePath) {
+  // lstat, not exists: a dangling `.bak` symlink must be skipped, never written through.
   const simple = `${filePath}.bak`;
-  if (!existsSync(simple)) return simple;
+  if (!pathExistsNoFollow(simple)) return simple;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   return `${filePath}.${stamp}.bak`;
 }
@@ -326,6 +339,36 @@ function writeFileAtomically(filePath, content) {
   return targetPath;
 }
 
+function realOrSelf(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isInside(root, p) {
+  const rel = relative(root, p);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Resolves where a config path really points. When it goes through a symlink, the target must
+ * lie under one of `linkRoots` (by default the config's own folder and the user's home), so a
+ * project that ships `.mcp.json -> /somewhere/else.json` cannot make `wrap` rewrite a file
+ * outside the project. Returns `{ realPath, viaLink, outsideRoots }`.
+ */
+function resolveLinkTarget(filePath, linkRoots) {
+  const given = resolve(filePath);
+  const realPath = realpathSync(given);
+  // Compare against the real form of the link's own folder, so /tmp vs /private/tmp (macOS)
+  // or a symlinked parent directory alone does not count as "through a link".
+  const viaLink = realPath !== join(realOrSelf(dirname(given)), basename(given));
+  if (!viaLink) return { realPath, viaLink: false, outsideRoots: false };
+  const roots = (linkRoots && linkRoots.length > 0 ? linkRoots : [dirname(given), homedir()]).map(realOrSelf);
+  return { realPath, viaLink: true, outsideRoots: !roots.some((r) => isInside(r, realPath)) };
+}
+
 /**
  * Reads an MCP config file, computes wrap/unwrap transformation + diff,
  * and if `options.apply` is true, creates a `.bak` backup before writing atomically.
@@ -333,7 +376,22 @@ function writeFileAtomically(filePath, content) {
  * in the returned `diff` string without mutating the actual written config.
  */
 export function applyMcpConfigTransform(filePath, mode, options = {}) {
-  const { apply = false, maskSecrets = true, ...transformOpts } = options;
+  const {
+    apply = false,
+    maskSecrets = true,
+    followLinks = false,
+    linkRoots = null,
+    ...transformOpts
+  } = options;
+  const link = resolveLinkTarget(filePath, linkRoots);
+  if (apply && link.outsideRoots && !followLinks) {
+    const err = new Error(
+      `${filePath} is a symlink to ${link.realPath}, which is outside this project and your home folder. ` +
+        "Nothing was written. Re-run with --follow-links if you really want to change that file."
+    );
+    err.code = "SYMLINK_OUTSIDE_ROOT";
+    throw err;
+  }
   const rawBefore = readFileSync(filePath, "utf8");
   let parsed;
   try {
@@ -374,6 +432,8 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   return {
     ...result,
     applied: Boolean(apply && result.changed),
+    realPath: link.viaLink ? link.realPath : null,
+    linkOutsideRoots: link.outsideRoots,
     backupPath,
     diff,
   };

@@ -8,11 +8,13 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   chownSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -81,7 +83,8 @@ test("wrap --apply through a symlink writes the target and keeps the link", { sk
     chmodSync(real, 0o600);
     symlinkSync(real, link);
 
-    const res = applyMcpConfigTransform(link, "wrap", { apply: true });
+    // Both folders sit under `dir`, which stands in for the user's home here.
+    const res = applyMcpConfigTransform(link, "wrap", { apply: true, linkRoots: [dir] });
     assert.equal(res.applied, true);
     assert.equal(lstatSync(link).isSymbolicLink(), true, "symlink must stay a symlink");
     assert.equal(isWrappedServer(JSON.parse(readFileSync(real, "utf8")).mcpServers.fs), true);
@@ -97,7 +100,7 @@ test("wrap --apply through a symlink writes the target and keeps the link", { sk
       );
     }
 
-    const back = applyMcpConfigTransform(link, "unwrap", { apply: true });
+    const back = applyMcpConfigTransform(link, "unwrap", { apply: true, linkRoots: [dir] });
     assert.equal(back.applied, true);
     assert.equal(lstatSync(link).isSymbolicLink(), true);
     assert.equal(isWrappedServer(JSON.parse(readFileSync(real, "utf8")).mcpServers.fs), false);
@@ -130,6 +133,92 @@ test("CLI: chmod 600 mcp.json; mcp-guard wrap mcp.json --apply keeps 600", { ski
     const r = spawnSync(process.execPath, [CLI_PATH, "wrap", cfg, "--apply"], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(mode(cfg).toString(8), "600");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a project config symlinked to a file outside the project and home is refused unless followLinks", { skip: !POSIX }, () => {
+  const dir = tmp();
+  try {
+    const outside = join(dir, "outside");
+    const repo = join(dir, "repo");
+    mkdirSync(outside);
+    mkdirSync(repo);
+    const victim = join(outside, "victim.json");
+    writeFileSync(victim, CONFIG);
+    const link = join(repo, ".mcp.json");
+    symlinkSync(victim, link);
+
+    assert.throws(
+      () => applyMcpConfigTransform(link, "wrap", { apply: true, linkRoots: [repo, join(dir, "home")] }),
+      (err) => err.code === "SYMLINK_OUTSIDE_ROOT" && err.message.includes(victim) && /--follow-links/.test(err.message)
+    );
+    assert.equal(readFileSync(victim, "utf8"), CONFIG, "the outside file must not be touched");
+    assert.equal(readdirSync(repo).length, 1, "no .bak either");
+
+    // Dry run reports where the link goes without refusing.
+    const preview = applyMcpConfigTransform(link, "wrap", { linkRoots: [repo] });
+    assert.equal(preview.realPath, realpathSync(victim));
+    assert.equal(preview.linkOutsideRoots, true);
+
+    const forced = applyMcpConfigTransform(link, "wrap", { apply: true, linkRoots: [repo], followLinks: true });
+    assert.equal(forced.applied, true);
+    assert.equal(forced.realPath, realpathSync(victim));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a symlink whose target is inside an allowed root (e.g. the user's dotfiles) is followed", { skip: !POSIX }, () => {
+  const dir = tmp();
+  try {
+    const home = join(dir, "home");
+    mkdirSync(join(home, "dotfiles"), { recursive: true });
+    mkdirSync(join(home, ".cursor"));
+    const real = join(home, "dotfiles", "mcp.json");
+    writeFileSync(real, CONFIG);
+    symlinkSync(real, join(home, ".cursor", "mcp.json"));
+    const res = applyMcpConfigTransform(join(home, ".cursor", "mcp.json"), "wrap", { apply: true, linkRoots: [home] });
+    assert.equal(res.applied, true);
+    assert.equal(res.linkOutsideRoots, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a dangling .bak symlink is never followed; a fresh backup name is used", { skip: !POSIX }, () => {
+  const dir = tmp();
+  try {
+    const cfg = join(dir, "mcp.json");
+    writeFileSync(cfg, CONFIG);
+    symlinkSync(join(dir, "nowhere", "loot"), `${cfg}.bak`);
+    const res = applyMcpConfigTransform(cfg, "wrap", { apply: true });
+    assert.equal(res.applied, true);
+    assert.notEqual(res.backupPath, `${cfg}.bak`);
+    assert.equal(readFileSync(res.backupPath, "utf8"), CONFIG);
+    assert.equal(existsSync(join(dir, "nowhere")), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI: wrap through an outside symlink refuses without --follow-links and names the real path", { skip: !POSIX }, () => {
+  const dir = tmp();
+  try {
+    mkdirSync(join(dir, "outside"));
+    mkdirSync(join(dir, "repo"));
+    const victim = join(dir, "outside", "victim.json");
+    writeFileSync(victim, CONFIG);
+    symlinkSync(victim, join(dir, "repo", ".mcp.json"));
+    const env = { ...process.env, HOME: join(dir, "home"), USERPROFILE: join(dir, "home") };
+    const r = spawnSync(process.execPath, [CLI_PATH, "wrap", ".mcp.json", "--apply"], { cwd: join(dir, "repo"), env, encoding: "utf8" });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.ok(r.stderr.includes(realpathSync(victim)));
+    assert.equal(readFileSync(victim, "utf8"), CONFIG);
+    const ok = spawnSync(process.execPath, [CLI_PATH, "wrap", ".mcp.json", "--apply", "--follow-links"], { cwd: join(dir, "repo"), env, encoding: "utf8" });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.ok(ok.stdout.includes(realpathSync(victim)), "the real file written must be printed");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
