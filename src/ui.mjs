@@ -730,12 +730,15 @@ export async function startUiServer(options = {}) {
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const status =
-        typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500
+      const tooDeep = err?.code === "FRAME_TOO_DEEP";
+      const status = tooDeep
+        ? 400
+        : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500
           ? err.statusCode
           : 500;
-      const clientMessage =
-        status === 413
+      const clientMessage = tooDeep
+        ? "Payload is nested too deeply to inspect."
+        : status === 413
           ? `Request body exceeds ${MAX_API_BODY_BYTES} bytes.`
           : status === 400
             ? "Invalid JSON request body."

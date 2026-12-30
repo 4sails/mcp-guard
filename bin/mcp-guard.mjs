@@ -22,6 +22,7 @@ import {
   runSetupWizard,
   startUiServer,
   SEVERITY_RANK,
+  DEFAULT_MAX_FRAME_DEPTH,
 } from "../src/index.mjs";
 
 const PKG = JSON.parse(
@@ -623,6 +624,19 @@ function sanitizeReportForCli(report, showPreviews) {
   };
 }
 
+/** guardMcpResponse, but an over-deep input is a clean usage error (exit 2), not a crash. */
+function guardOrExit(value, opts, label) {
+  try {
+    return guardMcpResponse(value, opts);
+  } catch (err) {
+    if (err?.code === "FRAME_TOO_DEEP") {
+      console.error(`Error: ${label} is nested more than ${DEFAULT_MAX_FRAME_DEPTH} levels deep; not scanned.`);
+      process.exit(2);
+    }
+    throw err;
+  }
+}
+
 if (cmd === "scan") {
   const scanArgs = args.slice(1);
   validateCommandFlags("scan", scanArgs);
@@ -687,7 +701,7 @@ if (cmd === "scan") {
     let unsafeRecords = 0;
 
     for (const entry of parsed.records) {
-      const res = guardMcpResponse(entry.value, guardOpts);
+      const res = guardOrExit(entry.value, guardOpts, `${sourceLabel}:${entry.line}`);
       totalRedacted += res.report.secretsAndPiiRedacted;
       totalAlerts += res.report.injectionAlerts.length;
       if (!res.report.safe) unsafeRecords++;
@@ -711,7 +725,7 @@ if (cmd === "scan") {
     process.exit(aggregate.safe ? 0 : 1);
   }
 
-  const result = guardMcpResponse(parsed.data, guardOpts);
+  const result = guardOrExit(parsed.data, guardOpts, sourceLabel);
   console.log(JSON.stringify(sanitizeReportForCli(result.report, showPreviews), null, 2));
   process.exit(result.report.safe ? 0 : 1);
 }

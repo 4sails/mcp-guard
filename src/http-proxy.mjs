@@ -12,7 +12,7 @@ import http from "node:http";
 import { createRequestGuard, formatHostForUrl } from "./origin-guard.mjs";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
-import { inspectFrame, DEFAULT_MAX_FRAME_BYTES } from "./proxy.mjs";
+import { inspectFrame, isPreExecutionBlock, DEFAULT_MAX_FRAME_BYTES } from "./proxy.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import {
   resolveInspectOptions,
@@ -562,7 +562,7 @@ export async function startHttpProxy(options = {}) {
           inbound.findings.length > 0 ||
           inbound.policyRules.length > 0 ||
           inbound.unparseable ||
-          inbound.action === "secret_blocked"
+          isPreExecutionBlock(inbound.action)
         ) {
           logStderr(
             `dir=agent->mcp method=${sanitizeLogToken(inbound.method)} tool=${sanitizeLogToken(inbound.tool)} action=${inbound.action} scrubbed=${inbound.findings.length}`
@@ -571,8 +571,7 @@ export async function startHttpProxy(options = {}) {
 
         // Pre-execution policy block (single request or all-denied batch): reply directly without touching upstream
         if (
-          inbound.action === "policy_denied" ||
-          inbound.action === "secret_blocked" ||
+          isPreExecutionBlock(inbound.action) ||
           (inbound.output === null && inbound.repliesToClient.length > 0)
         ) {
           if (inbound.repliesToClient.length > 0) {
@@ -591,7 +590,7 @@ export async function startHttpProxy(options = {}) {
         if (sessionCtx.pendingCalls) {
           if (inbound.isBatch && Array.isArray(inbound.batchItems)) {
             for (const item of inbound.batchItems) {
-              if (item.action !== "policy_denied" && item.action !== "secret_blocked") {
+              if (!isPreExecutionBlock(item.action)) {
                 sessionCtx.pendingCalls.remember(item.id, item.method, item.tool);
               }
             }

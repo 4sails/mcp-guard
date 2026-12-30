@@ -265,6 +265,8 @@ export interface InspectFrameOptions {
    * `rehydrateOutboundPii`) chooses: `false` is what `--default-no-pii` sets. Default `true`.
    */
   defaultRedactPii?: boolean;
+  /** Frames nested deeper than this are refused (JSON-RPC -32005), never walked. Default 256. */
+  maxFrameDepth?: number;
   redactOutboundPii?: boolean;
   /**
    * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
@@ -294,7 +296,9 @@ export interface InspectFrameResult {
     | "drop_and_reply"
     | "tainted"
     | "policy_denied"
-    | "secret_blocked";
+    | "secret_blocked"
+    | "too_deep"
+    | "inspect_failed";
   output: string | null;
   repliesToUpstream: string[];
   repliesToClient: string[];
@@ -595,6 +599,8 @@ export declare function taintUntrustedPayload<T = unknown>(
 ): TaintResult<T>;
 
 export declare const DEFAULT_MAX_FRAME_BYTES: number;
+/** Deepest array/object nesting inspected (256); deeper frames are refused with -32005. */
+export declare const DEFAULT_MAX_FRAME_DEPTH: number;
 
 export declare function createFrameParser(
   onFrame: (frame: ParsedFrame) => void,
