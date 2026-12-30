@@ -22,6 +22,7 @@ import {
   createAuditRecorder,
   sanitizeLogToken,
 } from "./proxy-core.mjs";
+import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError, measureJsonDepth } from "./limits.mjs";
 
 const MAX_HEADER_BYTES = 8192;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB DoS cap
@@ -331,7 +332,10 @@ const MAX_LISTED_LOCATIONS = 5;
  * the same `a.b[0]` form as `redactPayload` findings so `tools.allowSecretFields` applies.
  */
 function findPlaceholderPaths(node, path, skipPaths, out, depth = 0) {
-  if (depth > 64 || out.length >= 100) return out;
+  // No silent depth cut-off (that would let a deep placeholder through): frames are refused
+  // before inspection when deeper than the limit, and this throws if one still gets here.
+  if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
+  if (out.length >= 100) return out;
   if (skipPaths && path && skipPaths.has(path)) return out;
   if (typeof node === "string") {
     const m = REDACTION_PLACEHOLDER_RE.exec(node);
@@ -427,7 +431,71 @@ function safeLabel(value) {
 
 /** Actions where the message was answered locally and never sent upstream. */
 export function isPreExecutionBlock(action) {
-  return action === "policy_denied" || action === "secret_blocked";
+  return action === "policy_denied" || action === "secret_blocked" || action === "too_deep" || action === "inspect_failed";
+}
+
+function refusalError(id, kind, limit) {
+  const message =
+    kind === "too_deep"
+      ? `Blocked by mcp-guard: the message is nested too deeply (more than ${limit} levels), so it was not inspected or forwarded.`
+      : "Blocked by mcp-guard: the message could not be inspected, so it was not forwarded.";
+  return { jsonrpc: "2.0", id, error: { code: -32005, message, data: { blockedBy: "mcp-guard", reason: kind } } };
+}
+
+function validId(id) {
+  return typeof id === "string" || typeof id === "number" ? id : null;
+}
+
+/**
+ * Fail-closed answer for a frame mcp-guard will not inspect (too deep, or the inspection
+ * itself failed). Nothing of the frame is forwarded. Whoever sent a request gets a -32005
+ * error with the same id, so no call hangs: agent requests are answered to the agent, server
+ * requests to the server, and a server *response* becomes an error response to the agent.
+ * Notifications and frames without a usable id are dropped. Never quotes the frame.
+ */
+function refuseFrame(raw, direction, kind, limit) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  const messages = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+  const repliesToClient = [];
+  const repliesToUpstream = [];
+  const toAgent = [];
+  let first = null;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;
+    const id = validId(msg.id);
+    const method = typeof msg.method === "string" ? msg.method : null;
+    if (!first) first = { id, method, tool: method && typeof msg.params?.name === "string" ? msg.params.name : null };
+    if (id === null) continue;
+    const reply = refusalError(id, kind, limit);
+    if (direction === "agent->mcp") {
+      // A request goes back to the agent; a response to a server request goes to the server.
+      if (method) repliesToClient.push(JSON.stringify(reply));
+      else repliesToUpstream.push(JSON.stringify(reply));
+    } else if (method) {
+      repliesToUpstream.push(JSON.stringify(reply));
+    } else {
+      toAgent.push(reply);
+    }
+  }
+  return {
+    action: kind,
+    output: toAgent.length === 0 ? null : JSON.stringify(Array.isArray(parsed) ? toAgent : toAgent[0]),
+    repliesToUpstream,
+    repliesToClient,
+    findings: [],
+    injectionAlerts: [],
+    policyRules: [],
+    taintedPaths: [],
+    unparseable: parsed === null,
+    id: first?.id ?? null,
+    method: safeLabel(first?.method ?? null),
+    tool: safeLabel(first?.tool ?? null),
+  };
 }
 
 function shouldBlockAlerts(alerts, blockMinRules) {
@@ -730,8 +798,23 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
 /**
  * Inspects a single framed JSON-RPC payload (or unparseable raw frame) in either direction.
  * Never fails open on unparseable frames: raw text is always scrubbed with redactText.
+ * Never throws: a frame nested deeper than `maxFrameDepth` (default
+ * `DEFAULT_MAX_FRAME_DEPTH`), or one whose inspection fails, is refused with action
+ * `too_deep` / `inspect_failed` (see `refuseFrame`) instead of crashing the proxy.
  */
 export function inspectFrame(raw, direction, options = {}) {
+  const limit = options.maxFrameDepth ?? DEFAULT_MAX_FRAME_DEPTH;
+  if (typeof raw === "string" && measureJsonDepth(raw, limit) > limit) {
+    return refuseFrame(raw, direction, "too_deep", limit);
+  }
+  try {
+    return inspectFrameUnchecked(raw, direction, options);
+  } catch (err) {
+    return refuseFrame(raw, direction, err?.code === "FRAME_TOO_DEEP" ? "too_deep" : "inspect_failed", limit);
+  }
+}
+
+function inspectFrameUnchecked(raw, direction, options = {}) {
   const {
     redactPii = true,
     redactOutboundPii = false,
@@ -1258,7 +1341,12 @@ export function runStdioProxy(command, args = [], options = {}) {
 
       recordAudit("mcp->agent", res, correlatedMethod, correlatedTool, latencyMs);
 
-      if (res.findings.length > 0 || res.injectionAlerts.length > 0 || res.unparseable) {
+      if (
+        res.findings.length > 0 ||
+        res.injectionAlerts.length > 0 ||
+        res.unparseable ||
+        isPreExecutionBlock(res.action)
+      ) {
         const parts = [
           "dir=mcp->agent",
           correlatedMethod ? `method=${sanitizeLogToken(correlatedMethod)}` : null,

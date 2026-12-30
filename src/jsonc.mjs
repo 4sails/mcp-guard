@@ -207,9 +207,24 @@ function scanTree(s) {
     }
     return { type: "string", start, end: i, value };
   };
+  let depth = 0;
   const parseValue = () => {
     ws();
     const start = i;
+    // Depth guard: refuse absurd nesting as a syntax error instead of overflowing the stack
+    // (MCP configs nest a handful of levels).
+    if (s[i] === "{" || s[i] === "[") {
+      depth++;
+      if (depth > 512) fail();
+      try {
+        return parseContainer(start);
+      } finally {
+        depth--;
+      }
+    }
+    return parseContainer(start); // scalars are handled at its end
+  };
+  const parseContainer = (start) => {
     const ch = s[i];
     if (ch === "{") {
       i++;

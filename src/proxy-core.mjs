@@ -25,7 +25,9 @@ export function mapAuditAction(res) {
     res.action === "replace" ||
     res.action === "drop_and_reply" ||
     res.action === "policy_denied" ||
-    res.action === "secret_blocked"
+    res.action === "secret_blocked" ||
+    res.action === "too_deep" ||
+    res.action === "inspect_failed"
   ) {
     return "blocked";
   }

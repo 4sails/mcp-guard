@@ -77,7 +77,7 @@ mcp-guard is a deterministic filter at the MCP boundary, not a sandbox. Be clear
 - **The prompt-injection tripwire is best effort:** 20 of 26 labelled attacks caught (76.9%) in our benchmark; paraphrased, base64 and non-English attacks get through. Markers help steer the model; they do not stop a determined injection.
 - **Only MCP traffic.** Built-in shell, file and browser tools of your agent bypass MCP and therefore mcp-guard. Pair it with client-side tool approvals and OS sandboxing.
 - **No authentication.** `http-proxy` passes OAuth through unchanged (401 challenges, `WWW-Authenticate`, `/.well-known` discovery); it does not authenticate clients. It refuses foreign `Host`/`Origin` headers but is meant for `127.0.0.1` or behind an authenticating reverse proxy.
-- **Robustness.** A frame nested about 20,000 levels deep makes the stdio proxy exit (nothing is forwarded, but the session ends).
+- **Size and depth limits.** Frames over 16 MiB or nested more than 256 levels are refused (JSON-RPC `-32005` for over-deep ones), not inspected; legitimate MCP traffic stays far below both.
 - **Redaction changes what the model sees** (see above); some workflows need `allowSecretFields` or `--rewrite-outbound-secrets`.
 
 Found a gap? Please [report it privately](https://github.com/4sails/mcp-guard/security/advisories/new).
@@ -232,7 +232,7 @@ Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) aga
 - **Fail-closed citation-scope ACL gate (`filterFactsForPrincipal`, `guardMcpResponse`):** Intersects fact citations against the caller's permitted Jira/Slack/Git scopes — dropping uncited or unauthorized facts, stripping private citations, and failing closed (`sanitized: null`, `report.acl.blocked: true`, `report.safe: false`) on unrecognized payload shapes. Verified against portable shared vectors in [`test/fixtures/acl-vectors.json`](./test/fixtures/acl-vectors.json).
 
 #### 4. Bidirectional Stdio + Streamable HTTP/SSE Proxy & Audit Log (`src/proxy.mjs`, `src/http-proxy.mjs`, `src/audit.mjs`)
-- **Stdio proxy (`mcp-guard proxy`):** Supports both **NDJSON** and **`Content-Length`** framing (recalculating UTF-8 byte lengths after redaction) with a bounded `16 MiB` default `maxFrameBytes` DoS cap plus JSON-RPC batch arrays.
+- **Stdio proxy (`mcp-guard proxy`):** Supports both **NDJSON** and **`Content-Length`** framing (recalculating UTF-8 byte lengths after redaction) with a bounded `16 MiB` default `maxFrameBytes` DoS cap and a nesting-depth cap (`DEFAULT_MAX_FRAME_DEPTH`, 256 levels; deeper frames are refused with JSON-RPC `-32005` instead of being walked) plus JSON-RPC batch arrays.
 - **Streamable HTTP / SSE proxy (`mcp-guard http-proxy`):** Built with zero-dep `node:http` and `fetch`, binding to `127.0.0.1` by default — protects remote Streamable HTTP & legacy SSE MCP servers (GitHub, Linear, Atlassian, Stripe) using the exact same `mcp-guard.json` policy engine, outbound secret blocking, inbound redaction, SSE event taint/blocking, and `--audit-log` core.
 - Never fails open on unparseable frames; drains streams cleanly on exit; handles `ENOENT`, `EPIPE`, `SIGINT`, and `SIGTERM`.
 - Pass `--audit-log <path.jsonl>` to record append-only structured events (`{ ts, dir, method, tool, action, rules, secretHashes, latencyMs }`) with one-way SHA-256 secret fingerprints (never raw secrets) and `tools/call` request→response tool correlation, then inspect them with `mcp-guard audit <path.jsonl>`.
