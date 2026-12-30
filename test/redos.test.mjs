@@ -45,6 +45,15 @@ test("ReDoS guard: every secret, PII, and injection rule stays linear (<50ms) on
     "%69%67%6E%6F%72%65+".repeat(2700),
     "yek ".repeat(12500),
     "://a:b@".repeat(7000),
+    // Review round: wrapped base64, separated hex, hex dumps, mixed alphabets.
+    "QUFBQUFBQUFBQUFBQUFB\n".repeat(2500),
+    "QUFB ".repeat(10000),
+    "0x41,".repeat(10000),
+    "41 ".repeat(16000),
+    "41:".repeat(16000),
+    "00000000  41 41 41 41 41 41 41 41  41 41 41 41 41 41 41 41  |AAAAAAAAAAAAAAAA|\n".repeat(650),
+    "00000000: 4141 4141 4141 4141 4141 4141 4141 4141  AAAAAAAAAAAAAAAA\n".repeat(750),
+    "a+b/c-d_".repeat(6000),
   ];
 
   for (const input of adversarialPayloads) {

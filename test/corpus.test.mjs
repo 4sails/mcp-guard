@@ -44,7 +44,7 @@ test("Scored Apache Kafka corpus enforces 0% benign FP rate, 100% secret catch, 
   );
 
   // 3b. The same secrets hidden by every supported obfuscation technique: 100% caught, nothing leaked
-  assert.equal(report.obfuscatedSecrets.total, 263);
+  assert.equal(report.obfuscatedSecrets.total, 407);
   assert.equal(
     report.obfuscatedSecrets.missedCount,
     0,

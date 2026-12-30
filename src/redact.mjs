@@ -10,7 +10,7 @@ import {
   OBFUSCATION_LIMITS,
   REVERSED_SECRET_HINT_RE,
   SECRET_HINT_RE,
-  buildUnicodeView,
+  buildUnicodeViews,
   createDecodeBudget,
   decodedViews,
   reverseString,
@@ -799,6 +799,19 @@ function obfuscationPrepass(text, normalized) {
   const findings = [];
   const take = (rule, secretVal, start, end, kind) => {
     const { finding, replacement } = makeObfuscatedFinding(rule, secretVal, kind, normalized);
+    // The same secret seen through two views (a wrapped block and one of its lines): one
+    // finding, redacting the smaller span.
+    for (let i = 0; i < findings.length; i++) {
+      const f = findings[i];
+      const sp = spans[i];
+      if (f.ruleId === finding.ruleId && f.hash === finding.hash && start < sp.end && sp.start < end) {
+        if (end - start < sp.end - sp.start) {
+          spans[i] = { start, end, replacement };
+          findings[i] = finding;
+        }
+        return;
+      }
+    }
     findings.push(finding);
     spans.push({ start, end, replacement });
   };
@@ -832,8 +845,7 @@ function obfuscationPrepass(text, normalized) {
   }
 
   // 4. Unicode view: zero-width/invisible characters, full-width forms, lookalikes.
-  const uv = buildUnicodeView(text);
-  if (uv) {
+  for (const uv of buildUnicodeViews(text)) {
     for (const hit of matchRulesInView(uv.view, normalized.rules, normalized)) {
       const [start, end] = uv.toOriginal(hit.start, hit.end);
       if (!uv.changedIn(start, end)) continue;
@@ -956,12 +968,15 @@ function redactStringInternal(text, normalized, contextKey = null) {
 // Split-secret windows: a secret split across siblings starts near the end of one field and
 // runs into the following ones. For field i the windows are the tail of field i plus the heads
 // of fields i+1..k for each k up to SPLIT_MAX_PIECES - 1 further fields, at most
-// SPLIT_WINDOW_CHARS long; every window is gated by one cheap anchor regex first, and a payload
-// scans at most SPLIT_SCAN_BUDGET window characters, so the pass stays linear.
+// SPLIT_WINDOW_CHARS long; every window is gated by one cheap anchor regex first. A payload checks
+// the first SPLIT_SCAN_BUDGET characters of its sibling strings (counted once per field); past
+// that, split detection stops (fail-open; plain and other views keep working). Each field costs
+// at most SPLIT_MAX_PIECES windows of SPLIT_WINDOW_CHARS, so the pass stays linear.
 const SPLIT_TAIL_CHARS = 256;
 const SPLIT_WINDOW_CHARS = 512;
 const SPLIT_MAX_PIECES = 8;
 const SPLIT_SCAN_BUDGET = 2_000_000;
+const SPLIT_ANCHOR_EDGE = 64;
 
 /** Continuation that looks like part of a credential rather than an ordinary next word. */
 function looksLikeTokenContinuation(text) {
@@ -991,10 +1006,34 @@ function findSplitSecrets(values, normalized) {
     total += v.length;
   }
 
+  // Anchor gate (SECRET_HINT_RE), computed once per field and once per boundary (the last and
+  // first SPLIT_ANCHOR_EDGE characters, for anchors split across two fields), instead of once
+  // per window.
+  const fieldAnchor = new Uint8Array(n);
+  const boundaryAnchor = new Uint8Array(n);
+  if (!normalized.hasCustomRules) {
+    for (let k = 0; k < n; k++) {
+      fieldAnchor[k] = SECRET_HINT_RE.test(values[k]) ? 1 : 0;
+      if (k + 1 < n) {
+        const edge = values[k].slice(-SPLIT_ANCHOR_EDGE) + values[k + 1].slice(0, SPLIT_ANCHOR_EDGE);
+        boundaryAnchor[k] = SECRET_HINT_RE.test(edge) ? 1 : 0;
+      }
+    }
+  }
+  const windowHasAnchor = (from, to) => {
+    for (let k = from; k <= to && k < n; k++) {
+      if (fieldAnchor[k] || (k < to && boundaryAnchor[k])) return true;
+    }
+    return false;
+  };
+
   const taken = [];
   for (let i = 0; i < n - 1; i++) {
     if (budget.remaining <= 0) break;
     const head = values[i];
+    // Charged by input characters, once per field, so the budget is what it says: the first
+    // SPLIT_SCAN_BUDGET characters of a payload's sibling strings are checked for splits.
+    budget.remaining -= head.length;
     if (head.length === 0) continue;
     const tailStart = Math.max(0, head.length - SPLIT_TAIL_CHARS);
     // The window starts with a boundary: field i starts a new token even if the field before it
@@ -1012,14 +1051,13 @@ function findSplitSecrets(values, normalized) {
       if (piece.length < values[k].length) break;
     }
     if (pieces.length === 0) continue;
-    if (!normalized.hasCustomRules && !SECRET_HINT_RE.test(prefix + pieces.map((p) => p.piece).join(""))) continue;
+    if (!normalized.hasCustomRules && !windowHasAnchor(i, i + pieces.length)) continue;
 
     let aligned = null;
     let inside = null;
     let win = prefix;
     for (const { k, piece, truncated } of pieces) {
       win += piece;
-      budget.remaining -= win.length;
       const boundary = win.length;
       let hit = null;
       for (const h of matchRulesInView(win + WINDOW_EDGE, normalized.secretRules, normalized)) {
@@ -1053,7 +1091,6 @@ function findSplitSecrets(values, normalized) {
           else if (!inside) inside = { hit, k };
         }
       }
-      if (budget.remaining <= 0) break;
     }
     const chosen = aligned ?? inside;
     if (!chosen) continue;
@@ -1125,15 +1162,26 @@ export function redactPayload(value, options = {}) {
    * Split-secret detection over the string children of one array (`pathOf(idx)`) or object
    * (`excluded(key)` for envelope/schema keys kept verbatim). Skipped paths never take part.
    */
+  function textContentOf(item) {
+    return item !== null && typeof item === "object" && !Array.isArray(item) && item.type === "text" && typeof item.text === "string"
+      ? item.text
+      : null;
+  }
+
   function splitAcross(node, pathOf, excluded) {
     const values = [];
     const indices = [];
     const keys = [];
     if (Array.isArray(node)) {
       for (let idx = 0; idx < node.length; idx++) {
-        if (typeof node[idx] !== "string") continue;
-        if (normalized.skipPathSet && normalized.skipPathSet.has(pathOf(idx))) continue;
-        values.push(node[idx]);
+        const item = node[idx];
+        // Plain strings, and MCP text content items ({ type: "text", text }), the standard
+        // tool-result shape, whose texts are adjacent pieces just like adjacent strings.
+        const value = typeof item === "string" ? item : textContentOf(item);
+        if (value === null) continue;
+        const itemPath = typeof item === "string" ? pathOf(idx) : `${pathOf(idx)}.text`;
+        if (normalized.skipPathSet && normalized.skipPathSet.has(itemPath)) continue;
+        values.push(value);
         indices.push(idx);
       }
     } else {
@@ -1187,10 +1235,12 @@ export function redactPayload(value, options = {}) {
         const split = normalized.detectObfuscation ? splitAcross(node, (idx) => `${path}[${idx}]`) : null;
         const outArr = node.map((item, idx) => {
           const spans = split?.spans.get(idx);
-          return walk(spans ? applySpans(item, spans) : item, `${path}[${idx}]`, depth + 1, null);
+          let input = item;
+          if (spans) input = typeof item === "string" ? applySpans(item, spans) : { ...item, text: applySpans(item.text, spans) };
+          return walk(input, `${path}[${idx}]`, depth + 1, null);
         });
         if (split) {
-          const paths = split.indices.map((idx) => `${path}[${idx}]`);
+          const paths = split.indices.map((idx) => (typeof node[idx] === "string" ? `${path}[${idx}]` : `${path}[${idx}].text`));
           for (const hit of split.hits) findings.push(splitFinding(hit, paths));
         }
         return outArr;

@@ -63,6 +63,18 @@ export function buildPlantedSecrets() {
   ];
 }
 
+function hexdumpC(v) {
+  const b = Buffer.from(v, "utf8");
+  const lines = [];
+  for (let o = 0; o < b.length; o += 16) {
+    const row = [...b.subarray(o, o + 16)].map((x) => x.toString(16).padStart(2, "0"));
+    const ascii = [...b.subarray(o, o + 16)].map((x) => (x >= 32 && x < 127 ? String.fromCharCode(x) : ".")).join("");
+    lines.push(`${o.toString(16).padStart(8, "0")}  ${row.slice(0, 8).join(" ").padEnd(23)}  ${row.slice(8).join(" ").padEnd(23)}  |${ascii}|`);
+  }
+  lines.push(b.length.toString(16).padStart(8, "0"));
+  return lines.join("\n");
+}
+
 const CYRILLIC_LOOKALIKES = { a: "\u0430", e: "\u0435", o: "\u043E", p: "\u0440", c: "\u0441", x: "\u0445", y: "\u0443" };
 
 /**
@@ -82,6 +94,14 @@ export function buildObfuscatedPlants(plants = buildPlantedSecrets()) {
     "full-width": (v) => v.replace(/[!-~]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0)),
     lookalike: (v) => v.replace(/[aeopcxy]/g, (c) => CYRILLIC_LOOKALIKES[c]),
     spaced: (v) => (/\s/.test(v) ? null : [...v].join(" ")),
+    // Line-wrapped base64 (16 columns, so every plant wraps; MIME/PEM use 76/64) and groups of 4.
+    "base64-wrapped": (v) => Buffer.from(v, "utf8").toString("base64").replace(/(.{16})(?=.)/g, "$1\n"),
+    "base64-groups": (v) => Buffer.from(v, "utf8").toString("base64").replace(/(.{4})(?=.)/g, "$1 "),
+    // Hex with separators, and a hexdump -C layout.
+    "hex-spaced": (v) => Buffer.from(v, "utf8").toString("hex").replace(/(..)(?=.)/g, "$1 "),
+    "hex-colon": (v) => Buffer.from(v, "utf8").toString("hex").replace(/(..)(?=.)/g, "$1:"),
+    "hex-0x": (v) => [...Buffer.from(v, "utf8")].map((b) => `0x${b.toString(16).padStart(2, "0")}`).join(", "),
+    hexdump: hexdumpC,
   };
   const out = [];
   for (const sec of plants) {

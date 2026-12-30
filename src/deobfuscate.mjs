@@ -43,28 +43,120 @@ export function createDecodeBudget(max = OBFUSCATION_LIMITS.decodeBudgetChars) {
   return { remaining: max };
 }
 
-// Candidate finders. Base64 and hex runs come from one hand-written pass over a lookup table
-// (each character is looked at once); the escape finders are one character class or one
-// fixed-width unit under a single quantifier, so a failed attempt costs at most the minimum
-// length and a match consumes its run.
+// Candidate finders. All of them are hand-written single passes over the text (each character
+// is looked at a bounded number of times). No regex with a repeated group is used here: V8's
+// regexp engine keeps a backtrack entry per repetition and overflows its stack on multi-MiB runs.
 const B64 = 1;
 const HEX = 2;
+const PCT = 4; // characters allowed in a percent-encoded run besides %NN
+const ALNUM = 8;
 const CHAR_CLASS = new Uint8Array(128);
 for (let c = 0; c < 128; c++) {
   const ch = String.fromCharCode(c);
   if (/[A-Za-z0-9+/_-]/.test(ch)) CHAR_CLASS[c] |= B64;
   if (/[0-9A-Fa-f]/.test(ch)) CHAR_CLASS[c] |= HEX;
+  if (/[A-Za-z0-9._~!$&'()*+,;=:@/?-]/.test(ch)) CHAR_CLASS[c] |= PCT;
+  if (/[A-Za-z0-9]/.test(ch)) CHAR_CLASS[c] |= ALNUM;
 }
+const cls = (text, i) => {
+  const c = text.charCodeAt(i);
+  return c < 128 ? CHAR_CLASS[c] : 0;
+};
+const isHexAt = (text, i) => i < text.length && (cls(text, i) & HEX) !== 0;
+const isAlnumAt = (text, i) => i >= 0 && i < text.length && (cls(text, i) & ALNUM) !== 0;
 
-/** Maximal base64-alphabet runs (with trailing `=` padding) and hex runs, in one pass. */
+/**
+ * Base64 and hex runs in one pass. A base64 run is maximal (plus up to two `=`); runs that are
+ * wrapped (pieces separated only by `\n`, `\r\n` or one space, each non-final piece a padding-free
+ * multiple of 4 characters: MIME/GNU 76, PEM 64, any width, or groups of 4) are also emitted
+ * joined, spanning the whole block, so a secret that crosses a line break is decoded too.
+ */
 function base64AndHexRuns(text, out) {
   const n = text.length;
+  // Wrapped-block state, fed one base64 run ("piece": start, coreEnd, end) at a time; only a
+  // piece that can be a non-final member (an unpadded multiple of 4, 16+ characters or exactly 4)
+  // opens a group, so ordinary words cost nothing.
+  let group = null; // [[start, coreEnd, end], …]
+  let groupsOfFour = false;
+  const emitGroup = (g) => {
+    if (g.length < 2) return;
+    const run = g.map(([s, , e]) => text.slice(s, e)).join("");
+    if (run.length >= OBFUSCATION_LIMITS.minBase64Chars) {
+      out.push({ start: g[0][0], end: g[g.length - 1][2], run, decode: decodeBase64Run });
+    }
+  };
+  const flush = () => {
+    if (group && group.length > 1) {
+      emitGroup(group);
+      // A short final line may be the next word of prose, not the end of the block: also try
+      // the block without it (findings keep the smaller span when both views see a secret).
+      const last = group[group.length - 1];
+      if (last[1] - last[0] < group[0][1] - group[0][0]) emitGroup(group.slice(0, -1));
+    }
+    group = null;
+  };
+  const canOpen = (s, ce, e) => {
+    const len = ce - s;
+    return e === ce && len % 4 === 0 && (len >= 16 || len === 4);
+  };
+  // Can the piece extend `group`? Two layouts: lines (each non-final line a padding-free multiple
+  // of 4, 16+ characters, all of the same width), or groups of exactly 4 separated by single
+  // spaces (so a 4-letter word before a token does not start a group). A final piece of length
+  // 1 (mod 4) cannot end a block. The gap must be exactly "\n", "\r\n" or " ".
+  const canJoin = (s, ce) => {
+    const prev = group[group.length - 1];
+    const gapLen = s - prev[2];
+    const g0 = text.charCodeAt(prev[2]);
+    let gap = 0; // 1 = space, 2 = line break
+    if (gapLen === 1 && g0 === 32) gap = 1;
+    else if ((gapLen === 1 && g0 === 10) || (gapLen === 2 && g0 === 13 && text.charCodeAt(prev[2] + 1) === 10)) gap = 2;
+    if (gap === 0) return null;
+    const len = prev[1] - prev[0];
+    const pieceLen = ce - s;
+    if (prev[2] > prev[1] || pieceLen % 4 === 1) return null;
+    const four = group.length === 1 ? len === 4 && gap === 1 && pieceLen <= 4 : groupsOfFour;
+    const width = group[0][1] - group[0][0];
+    const ok = four ? len === 4 && gap === 1 && pieceLen <= 4 : len % 4 === 0 && len >= 16 && len === width;
+    return ok ? { four } : null;
+  };
+  const onPiece = (s, ce, e) => {
+    if (group) {
+      const j = canJoin(s, ce);
+      if (j) {
+        if (group.length === 1) groupsOfFour = j.four;
+        group.push([s, ce, e]);
+        return;
+      }
+      // The previous piece may begin a block of its own (the last word of a line of prose,
+      // then the block): retry from it, so each piece is in at most two groups.
+      const prev = group[group.length - 1];
+      const hadMore = group.length > 1;
+      flush();
+      if (hadMore && canOpen(prev[0], prev[1], prev[2])) {
+        group = [prev];
+        groupsOfFour = false;
+        const again = canJoin(s, ce);
+        if (again) {
+          groupsOfFour = again.four;
+          group.push([s, ce, e]);
+          return;
+        }
+      }
+      group = null;
+    }
+    if (canOpen(s, ce, e)) {
+      group = [[s, ce, e]];
+      groupsOfFour = false;
+    }
+  };
+
   let b64Start = -1;
   let hexStart = -1;
   for (let i = 0; i <= n; i++) {
-    const c = i < n ? text.charCodeAt(i) : 32;
-    const cls = c < 128 ? CHAR_CLASS[c] : 0;
-    if (cls & HEX) {
+    const code = i < n ? text.charCodeAt(i) : 32;
+    const c = code < 128 ? CHAR_CLASS[code] : 0;
+    if (c === 0 && b64Start < 0 && hexStart < 0) continue; // fast path: outside any run
+    if (c & HEX) {
       if (hexStart < 0) hexStart = i;
     } else if (hexStart >= 0) {
       if (i - hexStart >= OBFUSCATION_LIMITS.minHexChars) {
@@ -72,7 +164,7 @@ function base64AndHexRuns(text, out) {
       }
       hexStart = -1;
     }
-    if (cls & B64) {
+    if (c & B64) {
       if (b64Start < 0) b64Start = i;
     } else if (b64Start >= 0) {
       let end = i;
@@ -80,13 +172,160 @@ function base64AndHexRuns(text, out) {
       if (i - b64Start >= OBFUSCATION_LIMITS.minBase64Chars) {
         out.push({ start: b64Start, end, run: text.slice(b64Start, end), decode: decodeBase64Run });
       }
+      // Pieces of 2+ characters: a block may end in "MA==".
+      if (i - b64Start >= 2) onPiece(b64Start, i, end);
       b64Start = -1;
     }
   }
+  flush();
 }
 
-const HEX_ESCAPE_RUN_RE = /(?:\\x[0-9A-Fa-f]{2}){8,}/g;
-const PERCENT_RUN_RE = /(?:%[0-9A-Fa-f]{2}|[A-Za-z0-9._~!$&'()*+,;=:@/?-]){12,}/g;
+/** `\x41\x4b…` runs (8+ escapes). */
+function hexEscapeRuns(text, out) {
+  let i = text.indexOf("\\x");
+  while (i >= 0) {
+    let p = i;
+    let digits = "";
+    while (text.charCodeAt(p) === 92 && text[p + 1] === "x" && isHexAt(text, p + 2) && isHexAt(text, p + 3)) {
+      digits += text.slice(p + 2, p + 4);
+      p += 4;
+    }
+    if (digits.length >= OBFUSCATION_LIMITS.minHexEscapes * 2) {
+      out.push({ start: i, end: p, run: digits, decode: decodeHexRun });
+    }
+    i = text.indexOf("\\x", Math.max(p, i + 2));
+  }
+}
+
+/** Percent-encoded runs: URL characters and %NN, 12+ characters with 3+ escapes. */
+function percentRuns(text, out) {
+  const n = text.length;
+  let start = -1;
+  let escapes = 0;
+  const close = (end) => {
+    if (start >= 0 && end - start >= 12 && escapes >= OBFUSCATION_LIMITS.minPercentEscapes) {
+      out.push({ start, end, run: text.slice(start, end), decode: null });
+    }
+    start = -1;
+    escapes = 0;
+  };
+  for (let i = 0; i < n; i++) {
+    if (text.charCodeAt(i) === 37 /* % */) {
+      if (isHexAt(text, i + 1) && isHexAt(text, i + 2)) {
+        if (start < 0) start = i;
+        escapes++;
+        i += 2;
+        continue;
+      }
+      close(i);
+      continue;
+    }
+    if (cls(text, i) & PCT) {
+      if (start < 0) start = i;
+    } else {
+      close(i);
+    }
+  }
+  close(n);
+}
+
+/**
+ * Hex bytes with separators: `41 4b 49`, `41:4b:49`, `41-4b`, `0x41,0x4b`, `0x41, 0x4b` (8+ bytes,
+ * each byte exactly two digits, not glued to other letters or digits).
+ */
+// Two separated hex bytes in a row, somewhere: a bounded pre-check before the full scan.
+const SEPARATED_HEX_HINT_RE = /[0-9A-Fa-f]{2}[ :,-] ?(?:0[xX])?[0-9A-Fa-f]{2}[ :,-]/;
+
+function separatedHexRuns(text, out) {
+  if (!SEPARATED_HEX_HINT_RE.test(text)) return;
+  const n = text.length;
+  const unitEnd = (p) => {
+    if (text[p] === "0" && (text[p + 1] === "x" || text[p + 1] === "X") && isHexAt(text, p + 2) && isHexAt(text, p + 3) && !isAlnumAt(text, p + 4)) {
+      return p + 4;
+    }
+    if (isHexAt(text, p) && isHexAt(text, p + 1) && !isAlnumAt(text, p + 2)) return p + 2;
+    return -1;
+  };
+  let i = 0;
+  while (i < n) {
+    if (!isHexAt(text, i) || isAlnumAt(text, i - 1)) {
+      i++;
+      continue;
+    }
+    let p = i;
+    let end = i;
+    let digits = "";
+    let count = 0;
+    for (;;) {
+      const ue = unitEnd(p);
+      if (ue < 0) break;
+      digits += text.slice(ue - 2, ue);
+      count++;
+      end = ue;
+      const c = text[ue];
+      if (c === "," && text[ue + 1] === " ") p = ue + 2;
+      else if (c === " " || c === ":" || c === "," || c === "-") p = ue + 1;
+      else break;
+    }
+    if (count >= 8) out.push({ start: i, end, run: digits, decode: decodeHexRun });
+    i = Math.max(end, i + 1);
+  }
+}
+
+/**
+ * Hex dumps, one block of consecutive lines: `xxd` (`00000000: 414b 4941  AKIA`), `hexdump -C`
+ * and `od -A x -t x1z` (`00000000  41 4b 49 41  …  |AKIA|`). The offset column and the text
+ * column are skipped; the bytes of all lines are decoded together.
+ */
+function hexDumpRuns(text, out) {
+  const n = text.length;
+  let blockStart = -1;
+  let blockEnd = -1;
+  let digits = "";
+  const flush = () => {
+    if (blockStart >= 0 && digits.length >= 16) {
+      out.push({ start: blockStart, end: blockEnd, run: digits, decode: decodeHexRun });
+    }
+    blockStart = -1;
+    digits = "";
+  };
+  let lineStart = 0;
+  while (lineStart < n) {
+    let lineEnd = text.indexOf("\n", lineStart);
+    if (lineEnd < 0) lineEnd = n;
+    let p = lineStart;
+    while (p < lineEnd && isHexAt(text, p)) p++;
+    const offsetLen = p - lineStart;
+    let lineDigits = "";
+    if (offsetLen >= 6 && offsetLen <= 16) {
+      const colon = text[p] === ":";
+      if (colon) p++;
+      while (p < lineEnd) {
+        let spaces = 0;
+        while (text[p + spaces] === " ") spaces++;
+        if (spaces === 0 || spaces > 2) break;
+        // xxd: two spaces start the text column; hexdump -C: two spaces mid-line, then "  |".
+        if (spaces === 2 && (colon || text[p + 2] === "|")) break;
+        const q = p + spaces;
+        let e = q;
+        while (e < lineEnd && isHexAt(text, e)) e++;
+        const len = e - q;
+        if (len === 0 || len % 2 !== 0 || len > 8 || (e < lineEnd && text[e] !== " " && text[e] !== "\r")) break;
+        lineDigits += text.slice(q, e);
+        p = e;
+      }
+    }
+    if (lineDigits.length >= 2) {
+      if (blockStart < 0) blockStart = lineStart;
+      blockEnd = lineEnd;
+      digits += lineDigits;
+    } else {
+      flush();
+    }
+    lineStart = lineEnd + 1;
+  }
+  flush();
+}
 
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: false });
 
@@ -127,16 +366,16 @@ function probeLooksLikeText(buf) {
 
 function decodeBase64Run(run) {
   let core = run.replace(/=+$/, "");
-  const url = /[-_]/.test(core);
-  if (url && /[+/]/.test(core)) return null; // mixed alphabets: not one encoding
+  const hasUrl = /[-_]/.test(core);
+  const hasStd = /[+/]/.test(core);
   if (core.length % 4 === 1) core = core.slice(0, -1); // a trailing stray character
   if (core.length < OBFUSCATION_LIMITS.minBase64Chars) return null;
-  const enc = url ? "base64url" : "base64";
-  if (core.length > BASE64_PROBE_CHARS && !probeLooksLikeText(Buffer.from(core.slice(0, BASE64_PROBE_CHARS), enc))) {
+  // Node's base64 decoder accepts both alphabets, even mixed; so do the tools that read it.
+  if (core.length > BASE64_PROBE_CHARS && !probeLooksLikeText(Buffer.from(core.slice(0, BASE64_PROBE_CHARS), "base64"))) {
     return null;
   }
-  const text = bytesToText(Buffer.from(core, enc));
-  return text === null ? null : { kind: url ? "base64url" : "base64", text };
+  const text = bytesToText(Buffer.from(core, "base64"));
+  return text === null ? null : { kind: hasUrl && !hasStd ? "base64url" : "base64", text };
 }
 
 function decodeHexRun(run) {
@@ -145,11 +384,6 @@ function decodeHexRun(run) {
     return null;
   }
   const text = bytesToText(Buffer.from(even, "hex"));
-  return text === null ? null : { kind: "hex", text };
-}
-
-function decodeHexEscapeRun(run) {
-  const text = bytesToText(Buffer.from(run.replace(/\\x/g, ""), "hex"));
   return text === null ? null : { kind: "hex", text };
 }
 
@@ -177,17 +411,11 @@ function decodePercentRun(run, formPlus) {
 function encodedRuns(text) {
   const out = [];
   base64AndHexRuns(text, out);
-  // The escape finders only run when their marker character is present at all.
-  const finders = [];
-  if (text.includes("\\x")) finders.push([HEX_ESCAPE_RUN_RE, decodeHexEscapeRun]);
-  if (text.includes("%")) finders.push([PERCENT_RUN_RE, null]);
-  for (const [re, decode] of finders) {
-    re.lastIndex = 0;
-    let m;
-    while ((m = re.exec(text)) !== null) {
-      out.push({ start: m.index, end: m.index + m[0].length, run: m[0], decode });
-    }
-  }
+  separatedHexRuns(text, out);
+  // The other finders only run when their marker is present at all.
+  if (text.includes("\\x")) hexEscapeRuns(text, out);
+  if (text.includes("%")) percentRuns(text, out);
+  if (text.includes("\n")) hexDumpRuns(text, out);
   return out;
 }
 
@@ -232,20 +460,14 @@ export function decodedViews(text, options = {}) {
 // Unicode view: invisible characters removed, NFKC (full-width, mathematical alphanumerics,
 // ideographic space), and common Cyrillic/Greek lookalikes folded to Latin.
 
+// Dropped from the view: default-ignorable code points (zero-width, bidi controls, fillers such
+// as U+3164/U+115F/U+17B4, variation selectors, tags), nonspacing and enclosing marks (combining
+// diacritics, U+20E3 keycap) and the blank braille pattern U+2800. Stacked on or between token
+// characters they hide a token from the plain rules while rendering as nothing (or as the token).
+const STRIP_RE = /^[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\u2800]$/u;
+
 function isInvisible(cp) {
-  return (
-    cp === 0x00ad ||
-    cp === 0x034f ||
-    cp === 0x061c ||
-    cp === 0x180e ||
-    (cp >= 0x200b && cp <= 0x200f) ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x206f) ||
-    cp === 0xfeff ||
-    (cp >= 0x0300 && cp <= 0x036f) || // combining diacritics stacked on token characters
-    (cp >= 0xfe00 && cp <= 0xfe0f) || // variation selectors
-    (cp >= 0xe0000 && cp <= 0xe007f) // Unicode tags
-  );
+  return STRIP_RE.test(String.fromCodePoint(cp));
 }
 
 // Cyrillic and Greek letters that render like Latin ones (Unicode confusables, Latin targets).
@@ -294,7 +516,6 @@ function foldCodePoint(cp) {
 }
 
 const NON_ASCII_RE = /[^\x00-\x7F]/;
-const NON_ASCII_GLOBAL_RE = /[^\x00-\x7F]/g;
 
 /**
  * Lookalike-folded text for the injection scanner (no offsets needed). ASCII passes through.
@@ -309,99 +530,226 @@ export function foldConfusables(text) {
   return out;
 }
 
+// Per-code-point class, cached (a 64 KiB table for the BMP, a Map for the rest).
+const KEEP = 1;
+const STRIP = 2;
+const LOOKALIKE = 3; // folded by the confusables map
+const NFKC_ASCII = 4; // folds to ASCII token characters (full-width, mathematical alphanumerics)
+const SPACE = 5; // Unicode whitespace: a token boundary, as \s is for the plain rules
+const BMP_CLASS = new Uint8Array(0x10000);
+const ASTRAL_CLASS = new Map();
+const WHITE_SPACE_RE = /^\p{White_Space}$/u;
+
+function classOf(cp) {
+  let c = cp < 0x10000 ? BMP_CLASS[cp] : (ASTRAL_CLASS.get(cp) ?? 0);
+  if (c !== 0) return c;
+  const ch = String.fromCodePoint(cp);
+  if (cp < 0x80) c = /\s/.test(ch) ? SPACE : KEEP;
+  else if (WHITE_SPACE_RE.test(ch)) c = SPACE;
+  else if (isInvisible(cp)) c = STRIP;
+  else if (CONFUSABLES.has(cp)) c = LOOKALIKE;
+  else c = foldCodePoint(cp) !== ch ? NFKC_ASCII : KEEP;
+  if (cp < 0x10000) BMP_CLASS[cp] = c;
+  else if (ASTRAL_CLASS.size < FOLD_CACHE_MAX) ASTRAL_CLASS.set(cp, c);
+  return c;
+}
+
+/** Original characters covered by Unicode views per string; beyond this, plain rules only. */
+export const MAX_UNICODE_VIEW_CHARS = 1024 * 1024;
+const VIEW_CONTEXT_TOKENS_BEFORE = 2;
+
 /**
- * Unicode-normalized view with an offset map, or null when nothing would change.
- * Returns `{ view, toOriginal(start, end), changedIn(start, end) }`.
+ * Regions of `text` where a Unicode view can change what the rules see: a token (between
+ * whitespace) that has a full-width/NFKC character, or an invisible character or lookalike next
+ * to ASCII letters or digits, plus two tokens before it and one after (for key names, `Bearer`).
+ * Plain Cyrillic, Greek, CJK or Indic prose has no such token and costs one classification pass.
  */
-export function buildUnicodeView(text) {
-  if (typeof text !== "string" || !NON_ASCII_RE.test(text)) return null;
-  // Most non-ASCII text (accents, curly quotes, CJK) changes nothing: check before building maps.
-  NON_ASCII_GLOBAL_RE.lastIndex = 0;
-  let needed = false;
-  let m;
-  while ((m = NON_ASCII_GLOBAL_RE.exec(text)) !== null) {
-    const cp = text.codePointAt(m.index);
-    const original = cp > 0xffff ? text.slice(m.index, m.index + 2) : text[m.index];
-    if (isInvisible(cp) || foldCodePoint(cp) !== original) {
-      needed = true;
-      break;
-    }
-    if (cp > 0xffff) NON_ASCII_GLOBAL_RE.lastIndex = m.index + 2;
-  }
-  if (!needed) return null;
+function unicodeRegions(text) {
   const n = text.length;
-  const parts = [];
-  const starts = []; // view code unit -> original start index
-  const widths = []; // view code unit -> original character width
-  const changed = new Uint32Array(n + 1); // prefix sums of changed original code units
-  let any = false;
+  const regions = [];
+  const ringStarts = [];
+  let tokStart = -1;
+  let ascii = false;
+  let strip = false;
+  let look = false;
+  let nfkc = false;
+  let extendNext = false;
+  const endToken = (end) => {
+    if (tokStart < 0) return;
+    if (extendNext) {
+      regions[regions.length - 1][1] = end;
+      extendNext = false;
+    }
+    if (nfkc || ((strip || look) && ascii)) {
+      const back = ringStarts.length > VIEW_CONTEXT_TOKENS_BEFORE ? ringStarts[ringStarts.length - 1 - VIEW_CONTEXT_TOKENS_BEFORE] : ringStarts[0] ?? tokStart;
+      const start = Math.min(back, tokStart);
+      const last = regions[regions.length - 1];
+      if (last && start <= last[1]) last[1] = end;
+      else regions.push([start, end]);
+      extendNext = true;
+    }
+    ringStarts.push(tokStart);
+    if (ringStarts.length > VIEW_CONTEXT_TOKENS_BEFORE + 1) ringStarts.shift();
+    tokStart = -1;
+    ascii = strip = look = nfkc = false;
+  };
   for (let i = 0; i < n; ) {
+    const cp = text.codePointAt(i);
+    const w = cp > 0xffff ? 2 : 1;
+    const c = cp < 0x80 ? (cp === 32 || (cp >= 9 && cp <= 13) ? SPACE : KEEP) : classOf(cp);
+    if (c === SPACE) {
+      endToken(i);
+    } else {
+      if (tokStart < 0) tokStart = i;
+      if (cp < 0x80) {
+        if ((cp >= 48 && cp <= 57) || ((cp | 32) >= 97 && (cp | 32) <= 122)) ascii = true;
+      } else if (c === STRIP) strip = true;
+      else if (c === LOOKALIKE) look = true;
+      else if (c === NFKC_ASCII) nfkc = true;
+    }
+    i += w;
+  }
+  endToken(n);
+  return regions;
+}
+
+/**
+ * Unicode-normalized views of the regions of `text` that need one (see unicodeRegions), each
+ * `{ view, toOriginal(start, end), changedIn(start, end) }` with original offsets. Built with
+ * typed arrays; at most MAX_UNICODE_VIEW_CHARS original characters per string.
+ */
+export function buildUnicodeViews(text) {
+  if (typeof text !== "string" || !NON_ASCII_RE.test(text)) return [];
+  const views = [];
+  let budget = MAX_UNICODE_VIEW_CHARS;
+  for (const [rs, re] of unicodeRegions(text)) {
+    if (budget <= 0) break;
+    const rEnd = Math.min(re, rs + budget);
+    budget -= rEnd - rs;
+    views.push(buildRegionView(text, rs, rEnd));
+  }
+  return views.filter(Boolean);
+}
+
+function buildRegionView(text, rs, re) {
+  const len = re - rs;
+  let cap = len + 16;
+  let units = new Uint16Array(cap);
+  let starts = new Uint32Array(cap);
+  let widths = new Uint8Array(cap);
+  const changed = new Uint32Array(len + 1); // prefix sums over the region's code units
+  let v = 0;
+  let any = false;
+  const push = (unit, origin, w) => {
+    if (v === cap) {
+      cap *= 2;
+      const u = new Uint16Array(cap);
+      u.set(units);
+      units = u;
+      const st = new Uint32Array(cap);
+      st.set(starts);
+      starts = st;
+      const wd = new Uint8Array(cap);
+      wd.set(widths);
+      widths = wd;
+    }
+    units[v] = unit;
+    starts[v] = origin;
+    widths[v] = w;
+    v++;
+  };
+  for (let i = rs; i < re; ) {
     const cp = text.codePointAt(i);
     const w = cp > 0xffff ? 2 : 1;
     let mark = 0;
     if (cp < 0x80) {
-      parts.push(text[i]);
-      starts.push(i);
-      widths.push(1);
-    } else if (isInvisible(cp)) {
-      mark = 1;
+      push(cp, i, 1);
     } else {
-      const folded = foldCodePoint(cp);
-      const original = w === 2 ? text.slice(i, i + 2) : text[i];
-      if (folded !== original) mark = 1;
-      for (let k = 0; k < folded.length; k++) {
-        parts.push(folded[k]);
-        starts.push(i);
-        widths.push(w);
+      const c = classOf(cp);
+      if (c === STRIP) {
+        mark = 1;
+      } else if (c === LOOKALIKE || c === NFKC_ASCII) {
+        const folded = c === LOOKALIKE ? CONFUSABLES.get(cp) : foldCodePoint(cp);
+        mark = 1;
+        for (let k = 0; k < folded.length; k++) push(folded.charCodeAt(k), i, w);
+      } else {
+        for (let k = 0; k < w; k++) push(text.charCodeAt(i + k), i, w);
       }
     }
     if (mark) any = true;
-    for (let k = 0; k < w; k++) changed[i + k + 1] = changed[i + k] + (k === 0 ? mark : 0);
+    const off = i - rs;
+    for (let k = 0; k < w && off + k < len; k++) changed[off + k + 1] = changed[off + k] + (k === 0 ? mark : 0);
     i += w;
   }
-  if (!any) return null;
-  const view = parts.join("");
+  if (!any || v === 0) return null;
+  const view = UTF16_DECODER.decode(units.subarray(0, v));
   return {
     view,
     toOriginal(start, end) {
-      const s = starts[start];
-      const e = starts[end - 1] + widths[end - 1];
-      return [s, e];
+      return [starts[start], starts[end - 1] + widths[end - 1]];
     },
     changedIn(start, end) {
-      return changed[end] - changed[start] > 0;
+      const a = Math.max(0, start - rs);
+      const b = Math.min(len, end - rs);
+      return b > a && changed[b] - changed[a] > 0;
     },
   };
 }
+
+const UTF16_DECODER = new TextDecoder("utf-16le");
 
 // --------------------------------------------------------------------------------------------
 // Spaced-out runs: `s k _ l i v e _ …`, `A|K|I|A|…`. One token character, then strictly
 // alternating separator and token character, for at least minSpacedChars token characters.
 
-const SPACED_TOKEN_CHAR_RE = /[A-Za-z0-9+/=_\-:@.]/;
-const SPACED_RUN_RE =
-  /[A-Za-z0-9+/=_\-:@.](?:[ \t\u00A0|,\u2022\u00B7][A-Za-z0-9+/=_\-:@.]){11,}/g;
+const SPACED_TOKEN = new Uint8Array(128);
+for (const ch of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-:@.") {
+  SPACED_TOKEN[ch.charCodeAt(0)] = 1;
+}
+const isSpacedToken = (c) => c < 128 && SPACED_TOKEN[c] === 1;
+const isSpacedSeparator = (c) => c === 32 || c === 9 || c === 0xa0 || c === 124 || c === 44 || c === 0x2022 || c === 0xb7;
 
 /**
  * Collapsed views of spaced-out runs. Each entry is `{ start, view }`; view character `k`
- * comes from original index `start + 2k`.
+ * comes from original index `start + 2k`. A hand-written scan (a regex with a repeated group
+ * overflows V8's backtrack stack on multi-MiB runs).
  */
 export function spacedOutViews(text) {
   const out = [];
-  if (typeof text !== "string" || text.length < OBFUSCATION_LIMITS.minSpacedChars * 2 - 1) return out;
-  SPACED_RUN_RE.lastIndex = 0;
-  let m;
-  while ((m = SPACED_RUN_RE.exec(text)) !== null) {
-    let start = m.index;
-    let end = m.index + m[0].length;
+  const minChars = OBFUSCATION_LIMITS.minSpacedChars;
+  if (typeof text !== "string" || text.length < minChars * 2 - 1) return out;
+  const n = text.length;
+  const emit = (runStart, runEnd) => {
+    // runStart..runEnd (exclusive) alternates token, separator, …, token.
+    let start = runStart;
+    let end = runEnd;
     // An edge character glued to a neighbouring word ("key s k _ l …", "… 3 3here") belongs to
     // that word, not to the spaced-out run.
-    if (start > 0 && SPACED_TOKEN_CHAR_RE.test(text[start - 1])) start += 2;
-    if (end < text.length && SPACED_TOKEN_CHAR_RE.test(text[end])) end -= 2;
-    if (end - start < OBFUSCATION_LIMITS.minSpacedChars * 2 - 1) continue;
+    if (start > 0 && isSpacedToken(text.charCodeAt(start - 1))) start += 2;
+    if (end < n && isSpacedToken(text.charCodeAt(end))) end -= 2;
+    if (end - start < minChars * 2 - 1) return;
     let view = "";
     for (let k = start; k < end; k += 2) view += text[k];
     out.push({ start, view });
+  };
+  let i = 0;
+  while (i < n) {
+    if (!isSpacedToken(text.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    // A run starts at the last token character before the first separator.
+    let runStart = i;
+    while (i + 1 < n && isSpacedToken(text.charCodeAt(i + 1))) i++;
+    runStart = i;
+    let runEnd = i + 1;
+    while (runEnd + 1 < n && isSpacedSeparator(text.charCodeAt(runEnd)) && isSpacedToken(text.charCodeAt(runEnd + 1))) {
+      runEnd += 2;
+    }
+    if (runEnd - runStart >= minChars * 2 - 1) emit(runStart, runEnd);
+    // The last token of this run may start the next word; continue from there.
+    i = runEnd > runStart + 1 ? runEnd - 1 : runStart + 1;
+    if (i === runStart) i++;
   }
   return out;
 }
