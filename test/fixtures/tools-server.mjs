@@ -8,9 +8,12 @@
 //   paged    : base split over two pages (nextCursor)
 //   badname  : base + a tool whose name holds terminal escape sequences
 // tools/call answers {called: <name>} so a test can see what reached the server.
+// TOOLS_ID_AS_STRING=1 answers tools/list with the request id as a string ("2" for 2), which
+// the MCP TypeScript SDK client still accepts (it matches responses by Number(id)).
 import { createInterface } from "node:readline";
 
 const variant = process.env.TOOLS_VARIANT || "base";
+const idAsString = process.env.TOOLS_ID_AS_STRING === "1";
 
 export const BASE_TOOLS = [
   {
@@ -71,11 +74,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     });
   } else if (msg.method === "tools/list") {
     const tools = toolsFor(variant);
+    const id = idAsString ? String(msg.id) : msg.id;
     if (variant === "paged") {
       const page = msg.params?.cursor === "p2" ? tools.slice(1) : tools.slice(0, 1);
-      send({ jsonrpc: "2.0", id: msg.id, result: { tools: page, ...(msg.params?.cursor ? {} : { nextCursor: "p2" }) } });
+      send({ jsonrpc: "2.0", id, result: { tools: page, ...(msg.params?.cursor ? {} : { nextCursor: "p2" }) } });
     } else {
-      send({ jsonrpc: "2.0", id: msg.id, result: { tools } });
+      send({ jsonrpc: "2.0", id, result: { tools } });
     }
   } else if (msg.method === "tools/call") {
     send({ jsonrpc: "2.0", id: msg.id, result: { called: msg.params?.name } });

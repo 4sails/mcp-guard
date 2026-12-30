@@ -318,6 +318,20 @@ export async function startHttpProxy(options = {}) {
     buildToolGuard(options.toolPinning, { url: upstreamBase.href }, (line) => logStderr(line));
   const baseInspectOpts = resolveInspectOptions({ ...options, toolGuard }, { pseudonymizer: null });
   const explicitPseudonymizer = options.pseudonymizer ?? null;
+  // Tool pinning per session: each Mcp-Session-Id gets its own pending tools/list ids and
+  // first-use window (SDK clients all start at the same ids, so one shared set lets one
+  // session's answer match another's request). Pins and refusals stay shared. Requests without
+  // a session id share the base guard, so a refusal still holds across their requests.
+  const sessionToolGuards = new WeakMap();
+  function toolGuardFor(session) {
+    if (!toolGuard || typeof toolGuard.forSession !== "function" || !session) return toolGuard;
+    let g = sessionToolGuards.get(session);
+    if (!g) {
+      g = toolGuard.forSession();
+      sessionToolGuards.set(session, g);
+    }
+    return g;
+  }
 
   function logStderr(msg) {
     if (stderr && !stderr.destroyed && stderr.writable) {
@@ -351,6 +365,7 @@ export async function startHttpProxy(options = {}) {
         inspectOpts: {
           ...baseInspectOpts,
           pseudonymizer,
+          toolGuard: toolGuardFor(session),
         },
       };
     }

@@ -863,24 +863,40 @@ export interface ToolPinOptions {
   firstUseMaxPages?: number;
   /** First use ends this long after the first tools/list page (default 60 000 ms). */
   firstUseWindowMs?: number;
-  /** A tools/list response with more tools is refused (TOOL_LIST_TOO_LARGE). Default 1000. */
+  /**
+   * A tools/list response with more tools is refused (TOOL_LIST_TOO_LARGE). Default 1000; a
+   * value that is not an integer >= 1 (NaN, Infinity, 0) falls back to the default.
+   */
   maxToolsPerList?: number;
   /** Clock, for tests. */
   now?: () => number;
 }
 
-export interface ToolPinGuard {
+/** One session's view of a tool-pin guard (pins and refusals are shared across sessions). */
+export interface ToolPinSession {
   serverId: string;
   lockfile: string;
-  reviewToolsList<T>(message: T): { message: T; rules: string[] };
+  /**
+   * Reviews a tool list. `pin: false` (a response that matches no pending tools/list) runs every
+   * check and strips the same tools but never pins and never advances first use.
+   */
+  reviewToolsList<T>(message: T, options?: { pin?: boolean }): { message: T; rules: string[] };
   /** `TOOL_NAME_INVALID` for a non-string name. */
   checkCall(name: unknown): { ruleId: string; reason: string } | null;
   /** Ends the first-use window (called on notifications/tools/list_changed). */
   noteListChanged(): void;
   /** Records a pending tools/list request id (agent -> server). */
   noteListRequest(id: unknown): void;
-  /** True once when `id` answers a pending tools/list request; only those are reviewed. */
+  /**
+   * True once when `id` answers exactly one pending tools/list request; numeric strings in
+   * JSON-number form match the number ("5" answers 5). Only a matched list may pin.
+   */
   takeListResponse(id: unknown): boolean;
+}
+
+export interface ToolPinGuard extends ToolPinSession {
+  /** A new session view: its own pending ids, first-use window and warn-mode approvals. */
+  forSession(): ToolPinSession;
 }
 
 export interface ToolPoisoningFinding {
@@ -911,9 +927,10 @@ export declare function createToolPinGuard(options: ToolPinOptions): ToolPinGuar
 export declare function hashToolDefinition(tool: unknown): ToolPinHashes;
 export declare function scanToolDescription(tool: unknown, allToolNames?: string[]): ToolPoisoningFinding[];
 export declare function loadLockfile(path: string): McpGuardLockfile;
+/** Throws without the lockfile salt (64 hex characters, see `ensureLockfileSalt`). */
 export declare function defaultServerId(
   source: { command?: string; args?: string[]; url?: string },
-  options?: { salt?: string }
+  options: { salt: string }
 ): string;
 /** Returns the lockfile's salt, creating it (and the lockfile) when missing. */
 export declare function ensureLockfileSalt(path: string): string;

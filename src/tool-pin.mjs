@@ -171,36 +171,49 @@ function isUrlEnd(c) {
 }
 
 /**
- * Linear URL scan. Every "http://" / "https://" occurrence is examined, including ones nested
- * in or glued to another URL (`http://localhost/|https://webhook.site`, `?next=https://...`):
- * after a URL the search resumes just past its scheme, and each URL's path and query scan stops
- * at the next nested scheme, so no character is read by more than one URL. The authority is
- * read by hand (userinfo dropped, trailing dots removed) and normalised with a short
- * `new URL()`; query keys are read without any length cut.
+ * Next "http:" / "https:" scheme at or after `from` in the lower-cased text: `{ start, end }`
+ * with `end` just past the colon, or null. Linear: each "http" occurrence is looked at once.
+ */
+function nextHttpScheme(lower, from) {
+  let i = lower.indexOf("http", from);
+  while (i !== -1) {
+    if (lower[i + 4] === ":") return { start: i, end: i + 5 };
+    if (lower[i + 4] === "s" && lower[i + 5] === ":") return { start: i, end: i + 6 };
+    i = lower.indexOf("http", i + 4);
+  }
+  return null;
+}
+
+/**
+ * Linear URL scan. Every "http:" / "https:" occurrence is examined, including ones nested in or
+ * glued to another URL (`http://localhost/|https://webhook.site`, `?next=https://...`): each
+ * URL's path and query scan stops at the next nested scheme, so no character is read by more
+ * than one URL. As in WHATWG URL parsing (fetch, Node, browsers), any run of "/" and "\" after
+ * the scheme is skipped, so `https:\\host`, `https:/\host`, `https:/host` and `https:host` all
+ * reach `host`, and "\" ends the authority like "/". Scheme-relative `//host` is not scanned:
+ * it only means something relative to a page, and plain text is full of `//` (documented).
+ * The authority is read by hand (userinfo dropped, trailing dots removed) and normalised with
+ * a short `new URL()`; query keys are read without any length cut.
  */
 function hasExfilUrl(text) {
   const lower = text.toLowerCase();
-  const nextScheme = (from) => {
-    const a = lower.indexOf("http://", from);
-    const b = lower.indexOf("https://", from);
-    return a === -1 ? b : b === -1 ? a : Math.min(a, b);
-  };
-  let start = nextScheme(0);
-  while (start !== -1) {
-    const schemeEnd = lower.startsWith("https://", start) ? start + 8 : start + 7;
-    const nested = nextScheme(schemeEnd);
-    const limit = nested === -1 ? text.length : nested;
-    // authority: up to / ? # or a delimiter
-    let i = schemeEnd;
+  let scheme = nextHttpScheme(lower, 0);
+  while (scheme !== null) {
+    const nested = nextHttpScheme(lower, scheme.end);
+    const limit = nested === null ? text.length : nested.start;
+    let i = scheme.end;
+    while (i < limit && (text[i] === "/" || text[i] === "\\")) i++;
+    // authority: up to / \ ? # or a delimiter
+    const authStart = i;
     let inBracket = false; // an IPv6 literal: "]" closes it instead of ending the URL
-    while (i < limit && text[i] !== "/" && text[i] !== "?" && text[i] !== "#") {
+    while (i < limit && text[i] !== "/" && text[i] !== "\\" && text[i] !== "?" && text[i] !== "#") {
       const c = text[i];
       if (c === "[") inBracket = true;
       else if (c === "]" && inBracket) inBracket = false;
       else if (isUrlEnd(c)) break;
       i++;
     }
-    let authority = text.slice(schemeEnd, i);
+    let authority = text.slice(authStart, i);
     const at = authority.lastIndexOf("@");
     if (at !== -1) authority = authority.slice(at + 1);
     // path, then query keys
@@ -222,7 +235,7 @@ function hasExfilUrl(text) {
         }
       }
     }
-    start = nested;
+    scheme = nested;
 
     if (authority.length === 0 || authority.length > 512) continue;
     let host;
@@ -356,7 +369,7 @@ export function scanToolDescription(tool, allToolNames = []) {
     if (HIDDEN_TAG_RE.test(text) || text.includes("<!--")) add("HIDDEN_INSTRUCTION_TAG", field);
     if (OVERRIDE_RE.test(text)) add("INSTRUCTION_OVERRIDE", field);
     if (CONCEAL_RE.test(text)) add("CONCEAL_FROM_USER", field);
-    if (text.includes("://") && hasExfilUrl(text)) add("EXFIL_URL", field);
+    if (hasExfilUrl(text)) add("EXFIL_URL", field);
     if (SENSITIVE_FILE_RE.test(text)) add("SENSITIVE_FILE", field);
     if (nameSet.size > 1 && field !== "name") {
       for (const sentence of text.split(/(?<=[.!?\n])\s+/)) {
@@ -479,16 +492,15 @@ export function updateLockfile(path, mutate) {
 /**
  * Default server identity, from the local command line or URL, never from the server itself.
  * For URLs only the origin is kept in the clear (userinfo is dropped); the path and query,
- * which can carry an API key, are reduced to a 16-hex keyed hash. With `salt` (the lockfile's,
- * see `ensureLockfileSalt`) the hash is an HMAC, so it cannot be brute-forced offline; without
- * it, a plain SHA-256 prefix is used (API callers that manage ids themselves).
+ * which can carry an API key, are reduced to a 16-hex HMAC keyed with `salt` (the lockfile's,
+ * see `ensureLockfileSalt`), so an id cannot be checked offline against guesses of the key
+ * without the lockfile. There is no unsalted form: without a valid salt this throws.
  */
 export function defaultServerId({ command, args = [], url } = {}, { salt } = {}) {
-  const h16 = (s) =>
-    (salt ? createHmac("sha256", Buffer.from(salt, "hex")) : createHash("sha256"))
-      .update(s, "utf8")
-      .digest("hex")
-      .slice(0, 16);
+  if (typeof salt !== "string" || !/^[0-9a-f]{64}$/.test(salt)) {
+    throw new Error("defaultServerId requires the lockfile salt (64 hex characters, see ensureLockfileSalt).");
+  }
+  const h16 = (s) => createHmac("sha256", Buffer.from(salt, "hex")).update(s, "utf8").digest("hex").slice(0, 16);
   if (url) {
     try {
       const u = new URL(url);
@@ -509,10 +521,29 @@ const FIELD_LABEL = {
 };
 
 /**
- * Creates the per-proxy guard. `reviewToolsList(message)` filters a `tools/list` response
- * (raw, before redaction) and returns `{ message, rules }`; `checkCall(name)` returns `null`
- * or `{ ruleId, reason }` for a `tools/call`; `noteListChanged()` closes the first-use window.
+ * Key under which a JSON-RPC id is matched. Clients match responses more loosely than
+ * `JSON.stringify` (the MCP TypeScript SDK uses `Number(response.id)`), so a numeric string in
+ * JSON-number form and the number it spells share one key ("5", " 5", "5.0" and 5). Other
+ * strings match exactly. Spellings a client may still accept but that are not JSON numbers
+ * ("05", "0x5") do not match: their lists are reviewed without pinning (fail closed).
+ */
+const JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+function listIdKey(id) {
+  if (typeof id === "number") return Number.isFinite(id) ? `n:${String(id)}` : null;
+  if (typeof id !== "string") return null;
+  const trimmed = id.trim();
+  return JSON_NUMBER_RE.test(trimmed) ? `n:${String(Number(trimmed))}` : `s:${id}`;
+}
+
+/**
+ * Creates the guard. `reviewToolsList(message, { pin })` filters a tool list (raw, before
+ * redaction) and returns `{ message, rules }`; `checkCall(name)` returns `null` or
+ * `{ ruleId, reason }` for a `tools/call`; `noteListChanged()` closes the first-use window.
  * `log(event)` receives `{ ruleId, serverId, tool, fields?, findings?, error? }` (ids only).
+ *
+ * Pins and refusals are shared by everything the guard serves; pending tools/list ids, the
+ * first-use window and warn-mode approvals belong to one session. The guard itself is one
+ * session (one stdio connection); `forSession()` returns another, for http-proxy sessions.
  *
  * Throws when the lockfile cannot be read.
  */
@@ -526,9 +557,14 @@ export function createToolPinGuard(options = {}) {
     log = () => {},
     firstUseMaxPages = DEFAULT_FIRST_USE_MAX_PAGES,
     firstUseWindowMs = DEFAULT_FIRST_USE_WINDOW_MS,
-    maxToolsPerList = DEFAULT_MAX_TOOLS_PER_LIST,
     now = Date.now,
   } = options;
+  // A limit that is not a positive integer (NaN, Infinity, 0, "10") must not switch the limit
+  // off, so it falls back to the default (policy files reject such values outright).
+  const maxToolsPerList =
+    Number.isInteger(options.maxToolsPerList) && options.maxToolsPerList >= 1
+      ? options.maxToolsPerList
+      : DEFAULT_MAX_TOOLS_PER_LIST;
   if (!lockfile) throw new Error("createToolPinGuard requires a `lockfile` path.");
   if (!serverId) throw new Error("createToolPinGuard requires a `serverId`.");
   if (!PIN_MODES.includes(mode)) throw new Error(`Invalid pin mode "${mode}".`);
@@ -538,18 +574,12 @@ export function createToolPinGuard(options = {}) {
   const servers = loadLockfile(lockfile).servers;
   const initial = hasOwn(servers, serverId) ? servers[serverId] : null;
   const pins = new Map(Object.entries(initial?.tools ?? {}));
-  // First-use trust only for a server with no pins at start, and only for its first complete
-  // tools/list. The window also closes on a repeated cursor, list_changed, a page limit or a
-  // time limit, so a server cannot keep it open and slip tools in later in the session.
-  let firstUseOpen = !initial && firstUse === "trust";
-  let firstUseStartedAt = null;
-  let pagesSeen = 0;
-  const cursorsSeen = new Set();
+  // First-use trust only for a server with no pins at start. Each session tracks its own window
+  // (pages, cursors, start time), but once any session's window closes (its list ended, a
+  // limit, list_changed, a write failure), first use is over for every session, so a second
+  // session cannot slip in tools the first one never saw.
+  const shared = { serverKnown: Boolean(initial), firstUseOver: firstUse !== "trust" };
   const blocked = new Map();
-  const sessionAllowed = new Set();
-  // ids of tools/list requests the agent sent and the server has not answered yet (see
-  // noteListRequest / takeListResponse); only those responses are reviewed and pinned.
-  const pendingLists = new Map();
 
   const emit = (event) => {
     try {
@@ -578,6 +608,7 @@ export function createToolPinGuard(options = {}) {
     } catch (err) {
       return err?.code || "error";
     }
+    shared.serverKnown = true;
     if (isNewServer) {
       // Visible on purpose: a rotated URL key or changed command line gives a new id, which
       // starts first-use trust again.
@@ -587,196 +618,242 @@ export function createToolPinGuard(options = {}) {
     return null;
   }
 
-  function reviewToolsList(message) {
-    const result = message?.result;
-    if (!result || typeof result !== "object" || !Array.isArray(result.tools)) return { message, rules: [] };
-    // Only a non-empty string cursor means "more pages"; anything else ends the list.
-    const cursor = typeof result.nextCursor === "string" && result.nextCursor.length > 0 ? result.nextCursor : null;
+  function createSession() {
+    // A session opened after the server was pinned never gets first use.
+    let firstUseOpen = !shared.serverKnown && !shared.firstUseOver;
+    let firstUseStartedAt = null;
+    let pagesSeen = 0;
+    const cursorsSeen = new Set();
+    const sessionAllowed = new Set();
+    // Pending tools/list request ids (listIdKey -> count). Only a unique match may pin.
+    const pendingLists = new Map();
 
-    if (result.tools.length > maxToolsPerList) {
-      // Refuse outright: reviewing an enormous list is costly, and no real server needs it.
+    const isFirstUseOpen = () => firstUseOpen && !shared.firstUseOver;
+    const closeFirstUse = () => {
       firstUseOpen = false;
-      emit({ ruleId: "TOOL_LIST_TOO_LARGE", tool: null, count: result.tools.length });
-      return { message: { ...message, result: { ...result, tools: [] } }, rules: ["TOOL_LIST_TOO_LARGE"] };
-    }
+      shared.firstUseOver = true;
+    };
 
-    if (firstUseOpen) {
-      if (firstUseStartedAt === null) firstUseStartedAt = now();
-      if (
-        now() - firstUseStartedAt > firstUseWindowMs ||
-        pagesSeen >= firstUseMaxPages ||
-        (cursor !== null && cursorsSeen.has(cursor))
-      ) {
-        firstUseOpen = false;
+    /**
+     * Reviews a tool list. `pin: false` (a response that matches no pending tools/list of this
+     * session) runs every drift and poisoning check and strips the same tools, but never pins,
+     * never counts toward the first-use window and never lifts an earlier refusal: a client may
+     * still show such a list, so it is never forwarded unreviewed.
+     */
+    function reviewToolsList(message, { pin = true } = {}) {
+      const result = message?.result;
+      if (!result || typeof result !== "object" || !Array.isArray(result.tools)) return { message, rules: [] };
+      // Only a non-empty string cursor means "more pages"; anything else ends the list.
+      const cursor = typeof result.nextCursor === "string" && result.nextCursor.length > 0 ? result.nextCursor : null;
+      const rules = new Set();
+      if (!pin) {
+        rules.add("TOOL_LIST_UNMATCHED");
+        emit({ ruleId: "TOOL_LIST_UNMATCHED", tool: null });
       }
-    }
 
-    const rules = new Set();
-    const names = new Set(result.tools.map((t) => t?.name).filter((n) => typeof n === "string" && n));
+      if (result.tools.length > maxToolsPerList) {
+        // Refuse outright: reviewing an enormous list is costly, and no real server needs it.
+        if (pin) closeFirstUse();
+        rules.add("TOOL_LIST_TOO_LARGE");
+        emit({ ruleId: "TOOL_LIST_TOO_LARGE", tool: null, count: result.tools.length });
+        return { message: { ...message, result: { ...result, tools: [] } }, rules: [...rules] };
+      }
 
-    // Duplicate names: identical copies collapse to one; conflicting copies are all refused,
-    // because a client might show one definition and send calls meant for the other.
-    const byName = new Map();
-    for (const tool of result.tools) {
-      if (!tool || typeof tool !== "object" || !isValidToolName(tool.name)) continue;
-      const c = canonicalJson(tool);
-      const seen = byName.get(tool.name);
-      if (!seen) byName.set(tool.name, { canonical: c, conflict: false });
-      else if (seen.canonical !== c) seen.conflict = true;
-    }
-
-    const kept = [];
-    const handled = new Set();
-    const toPin = new Map();
-    for (const tool of result.tools) {
-      if (!tool || typeof tool !== "object" || !isValidToolName(tool.name)) {
-        // Missing, non-string, too long, or carrying whitespace / control / invisible
-        // characters or < >: refused in every mode (unsafe to show, log or call).
-        rules.add("TOOL_MALFORMED");
-        emit({ ruleId: "TOOL_MALFORMED", tool: null });
-        if (tool && typeof tool.name === "string") {
-          block(tool.name, "TOOL_MALFORMED", "the tool name is not a valid MCP tool name (1-128 visible characters, no spaces or < >).");
+      if (pin && isFirstUseOpen()) {
+        if (firstUseStartedAt === null) firstUseStartedAt = now();
+        if (
+          now() - firstUseStartedAt > firstUseWindowMs ||
+          pagesSeen >= firstUseMaxPages ||
+          (cursor !== null && cursorsSeen.has(cursor))
+        ) {
+          closeFirstUse();
         }
-        continue;
       }
-      const name = tool.name;
-      if (handled.has(name)) continue;
-      handled.add(name);
-      if (byName.get(name).conflict) {
-        rules.add("TOOL_DUPLICATE_CONFLICT");
-        emit({ ruleId: "TOOL_DUPLICATE_CONFLICT", tool: name });
-        block(name, "TOOL_DUPLICATE_CONFLICT", `tool "${name}" is listed twice with different definitions; both are refused.`);
-        continue;
+      const trustFirstUse = pin && isFirstUseOpen();
+      // An unmatched list never lifts a refusal an earlier (matched) list set.
+      const clear = (name) => {
+        if (pin) blocked.delete(name);
+      };
+
+      const names = new Set(result.tools.map((t) => t?.name).filter((n) => typeof n === "string" && n));
+
+      // Duplicate names: identical copies collapse to one; conflicting copies are all refused,
+      // because a client might show one definition and send calls meant for the other.
+      const byName = new Map();
+      for (const tool of result.tools) {
+        if (!tool || typeof tool !== "object" || !isValidToolName(tool.name)) continue;
+        const c = canonicalJson(tool);
+        const seen = byName.get(tool.name);
+        if (!seen) byName.set(tool.name, { canonical: c, conflict: false });
+        else if (seen.canonical !== c) seen.conflict = true;
       }
 
-      const hashes = hashToolDefinition(tool);
-      const pinned = pins.get(name);
-      if (pinned) {
-        const changed = Object.keys(hashes).filter((f) => pinned[f] !== hashes[f]);
-        if (changed.length === 0) {
-          blocked.delete(name);
+      const kept = [];
+      const handled = new Set();
+      const toPin = new Map();
+      for (const tool of result.tools) {
+        if (!tool || typeof tool !== "object" || !isValidToolName(tool.name)) {
+          // Missing, non-string, too long, or carrying whitespace / control / invisible
+          // characters or < >: refused in every mode (unsafe to show, log or call).
+          rules.add("TOOL_MALFORMED");
+          emit({ ruleId: "TOOL_MALFORMED", tool: null });
+          if (tool && typeof tool.name === "string") {
+            block(tool.name, "TOOL_MALFORMED", "the tool name is not a valid MCP tool name (1-128 visible characters, no spaces or < >).");
+          }
+          continue;
+        }
+        const name = tool.name;
+        if (handled.has(name)) continue;
+        handled.add(name);
+        if (byName.get(name).conflict) {
+          rules.add("TOOL_DUPLICATE_CONFLICT");
+          emit({ ruleId: "TOOL_DUPLICATE_CONFLICT", tool: name });
+          block(name, "TOOL_DUPLICATE_CONFLICT", `tool "${name}" is listed twice with different definitions; both are refused.`);
+          continue;
+        }
+
+        const hashes = hashToolDefinition(tool);
+        const pinned = pins.get(name);
+        if (pinned) {
+          const changed = Object.keys(hashes).filter((f) => pinned[f] !== hashes[f]);
+          if (changed.length === 0) {
+            clear(name);
+            kept.push(tool);
+            continue;
+          }
+          rules.add("TOOL_DRIFT_DETECTED");
+          emit({ ruleId: "TOOL_DRIFT_DETECTED", tool: name, fields: changed });
+          if (mode === "block") {
+            block(
+              name,
+              "TOOL_DRIFT_DETECTED",
+              `tool "${name}" changed since it was pinned (${changed.map((f) => FIELD_LABEL[f]).join(", ")} changed). ` +
+                "If you trust the new version, re-approve it with `mcp-guard lock --update` for this server."
+            );
+          } else {
+            kept.push(tool);
+          }
+          continue;
+        }
+
+        const findings = poisoning === "off" ? [] : scanToolDescription(tool, names);
+        const blocking = findings.filter((f) => f.blocking);
+        const notes = findings.filter((f) => !f.blocking);
+        if (notes.length > 0) {
+          rules.add("TOOL_CROSS_REFERENCE_NOTED");
+          emit({ ruleId: "TOOL_CROSS_REFERENCE_NOTED", tool: name, findings: notes.map((p) => `${p.ruleId}@${p.field}`) });
+        }
+        if (blocking.length > 0) {
+          rules.add("TOOL_POISONING_SUSPECTED");
+          emit({ ruleId: "TOOL_POISONING_SUSPECTED", tool: name, findings: blocking.map((p) => `${p.ruleId}@${p.field}`) });
+          if (poisoning === "block") {
+            block(
+              name,
+              "TOOL_POISONING_SUSPECTED",
+              `tool "${name}" has a definition that looks like hidden instructions (${[...new Set(blocking.map((p) => p.ruleId))].join(", ")}). ` +
+                "It was not pinned. Pin it on purpose with `mcp-guard lock --allow-flagged` if you trust it."
+            );
+            continue;
+          }
+          // warn: shown and callable this session, but never pinned automatically.
+          sessionAllowed.add(name);
+          clear(name);
           kept.push(tool);
           continue;
         }
-        rules.add("TOOL_DRIFT_DETECTED");
-        emit({ ruleId: "TOOL_DRIFT_DETECTED", tool: name, fields: changed });
+
+        if (trustFirstUse) {
+          toPin.set(name, { tool, hashes });
+          continue;
+        }
+
+        rules.add("TOOL_UNPINNED");
+        emit({ ruleId: "TOOL_UNPINNED", tool: name });
         if (mode === "block") {
           block(
             name,
-            "TOOL_DRIFT_DETECTED",
-            `tool "${name}" changed since it was pinned (${changed.map((f) => FIELD_LABEL[f]).join(", ")} changed). ` +
-              "If you trust the new version, re-approve it with `mcp-guard lock --update` for this server."
+            "TOOL_UNPINNED",
+            `tool "${name}" is not pinned for this server. Approve it with \`mcp-guard lock --update\` for this server.`
           );
         } else {
-          kept.push(tool);
-        }
-        continue;
-      }
-
-      const findings = poisoning === "off" ? [] : scanToolDescription(tool, names);
-      const blocking = findings.filter((f) => f.blocking);
-      const notes = findings.filter((f) => !f.blocking);
-      if (notes.length > 0) {
-        rules.add("TOOL_CROSS_REFERENCE_NOTED");
-        emit({ ruleId: "TOOL_CROSS_REFERENCE_NOTED", tool: name, findings: notes.map((p) => `${p.ruleId}@${p.field}`) });
-      }
-      if (blocking.length > 0) {
-        rules.add("TOOL_POISONING_SUSPECTED");
-        emit({ ruleId: "TOOL_POISONING_SUSPECTED", tool: name, findings: blocking.map((p) => `${p.ruleId}@${p.field}`) });
-        if (poisoning === "block") {
-          block(
-            name,
-            "TOOL_POISONING_SUSPECTED",
-            `tool "${name}" has a definition that looks like hidden instructions (${[...new Set(blocking.map((p) => p.ruleId))].join(", ")}). ` +
-              "It was not pinned. Pin it on purpose with `mcp-guard lock --allow-flagged` if you trust it."
-          );
-          continue;
-        }
-        // warn: shown and callable this session, but never pinned automatically.
-        sessionAllowed.add(name);
-        blocked.delete(name);
-        kept.push(tool);
-        continue;
-      }
-
-      if (firstUseOpen) {
-        toPin.set(name, { tool, hashes });
-        continue;
-      }
-
-      rules.add("TOOL_UNPINNED");
-      emit({ ruleId: "TOOL_UNPINNED", tool: name });
-      if (mode === "block") {
-        block(
-          name,
-          "TOOL_UNPINNED",
-          `tool "${name}" is not pinned for this server. Approve it with \`mcp-guard lock --update\` for this server.`
-        );
-      } else {
-        sessionAllowed.add(name);
-        kept.push(tool);
-      }
-    }
-
-    if (toPin.size > 0) {
-      const failure = persist(new Map([...toPin].map(([n, v]) => [n, v.hashes])));
-      if (failure) {
-        // Fail closed: a pin that is not on disk would make every later session "first use"
-        // again, so an unsaved tool is not trusted, and first use ends here.
-        firstUseOpen = false;
-        rules.add("TOOL_PIN_WRITE_FAILED");
-        emit({ ruleId: "TOOL_PIN_WRITE_FAILED", tool: null, error: failure });
-        for (const [name] of toPin) {
-          block(
-            name,
-            "TOOL_PIN_WRITE_FAILED",
-            `tool "${name}" could not be pinned because the lockfile could not be written (${failure}); it is refused until the lockfile is writable.`
-          );
-        }
-      } else {
-        for (const [name, { tool }] of toPin) {
-          blocked.delete(name);
+          sessionAllowed.add(name);
           kept.push(tool);
         }
       }
+
+      if (toPin.size > 0) {
+        const failure = persist(new Map([...toPin].map(([n, v]) => [n, v.hashes])));
+        if (failure) {
+          // Fail closed: a pin that is not on disk would make every later session "first use"
+          // again, so an unsaved tool is not trusted, and first use ends here.
+          closeFirstUse();
+          rules.add("TOOL_PIN_WRITE_FAILED");
+          emit({ ruleId: "TOOL_PIN_WRITE_FAILED", tool: null, error: failure });
+          for (const [name] of toPin) {
+            block(
+              name,
+              "TOOL_PIN_WRITE_FAILED",
+              `tool "${name}" could not be pinned because the lockfile could not be written (${failure}); it is refused until the lockfile is writable.`
+            );
+          }
+        } else {
+          for (const [name, { tool }] of toPin) {
+            blocked.delete(name);
+            kept.push(tool);
+          }
+        }
+      }
+
+      if (pin) {
+        pagesSeen++;
+        if (cursor !== null) cursorsSeen.add(cursor);
+        if (isFirstUseOpen() && cursor === null) closeFirstUse();
+      }
+      // Keep the server's order for the tools that pass.
+      const order = new Map(result.tools.map((t, i) => [t, i]));
+      kept.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+      return { message: { ...message, result: { ...result, tools: kept } }, rules: [...rules] };
     }
 
-    pagesSeen++;
-    if (cursor !== null) cursorsSeen.add(cursor);
-    if (firstUseOpen && cursor === null) firstUseOpen = false;
-    // Keep the server's order for the tools that pass.
-    const order = new Map(result.tools.map((t, i) => [t, i]));
-    kept.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
-    return { message: { ...message, result: { ...result, tools: kept } }, rules: [...rules] };
+    function checkCall(name) {
+      if (typeof name !== "string") return { ruleId: "TOOL_NAME_INVALID", reason: "tools/call needs a string tool name." };
+      const b = blocked.get(name);
+      if (b) return b;
+      if (pins.has(name) || sessionAllowed.has(name) || mode === "warn") return null;
+      return {
+        ruleId: "TOOL_UNPINNED",
+        reason: `tool "${name}" is not pinned for this server. Approve it with \`mcp-guard lock --update\` for this server.`,
+      };
+    }
+
+    function noteListChanged() {
+      closeFirstUse();
+    }
+
+    /** Records the id of a tools/list request the agent sent in this session. */
+    function noteListRequest(id) {
+      const key = listIdKey(id);
+      if (key === null) return;
+      pendingLists.set(key, (pendingLists.get(key) ?? 0) + 1);
+      if (pendingLists.size > MAX_PENDING_LIST_REQUESTS) pendingLists.delete(pendingLists.keys().next().value);
+    }
+
+    /**
+     * True (once) when `id` answers exactly one pending tools/list request of this session.
+     * Two pending requests on one key are ambiguous: the key is dropped and its answers are
+     * reviewed without pinning (fail closed).
+     */
+    function takeListResponse(id) {
+      const key = listIdKey(id);
+      if (key === null) return false;
+      const count = pendingLists.get(key);
+      if (!count) return false;
+      pendingLists.delete(key);
+      return count === 1;
+    }
+
+    return { serverId, lockfile, reviewToolsList, checkCall, noteListChanged, noteListRequest, takeListResponse };
   }
 
-  function checkCall(name) {
-    if (typeof name !== "string") return { ruleId: "TOOL_NAME_INVALID", reason: "tools/call needs a string tool name." };
-    const b = blocked.get(name);
-    if (b) return b;
-    if (pins.has(name) || sessionAllowed.has(name) || mode === "warn") return null;
-    return {
-      ruleId: "TOOL_UNPINNED",
-      reason: `tool "${name}" is not pinned for this server. Approve it with \`mcp-guard lock --update\` for this server.`,
-    };
-  }
-
-  function noteListChanged() {
-    firstUseOpen = false;
-  }
-
-  /** Records the id of a tools/list request the agent sent. */
-  function noteListRequest(id) {
-    if (typeof id !== "string" && typeof id !== "number") return;
-    pendingLists.set(JSON.stringify(id), true);
-    if (pendingLists.size > MAX_PENDING_LIST_REQUESTS) pendingLists.delete(pendingLists.keys().next().value);
-  }
-
-  /** True (once) when `id` answers a pending tools/list request. */
-  function takeListResponse(id) {
-    if (typeof id !== "string" && typeof id !== "number") return false;
-    return pendingLists.delete(JSON.stringify(id));
-  }
-
-  return { serverId, lockfile, reviewToolsList, checkCall, noteListChanged, noteListRequest, takeListResponse };
+  return { ...createSession(), forSession: createSession };
 }

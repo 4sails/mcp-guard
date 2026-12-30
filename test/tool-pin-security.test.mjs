@@ -22,9 +22,10 @@ test("F1 (high): a secret in the upstream URL path never reaches the lockfile, s
     const lockfile = join(dir, "mcp-guard.lock.json");
     const lines = [];
     const url = `https://mcp.example.test/mcp/${SECRET}/sse?key=${SECRET}`;
-    const id = defaultServerId({ url });
+    const salt = "0".repeat(64); // default ids are always salted (recheck 3, item 5)
+    const id = defaultServerId({ url }, { salt });
     assert.match(id, /^http:https:\/\/mcp\.example\.test#[0-9a-f]{16}$/);
-    assert.notEqual(defaultServerId({ url: "https://mcp.example.test/other" }), id, "different paths stay distinct");
+    assert.notEqual(defaultServerId({ url: "https://mcp.example.test/other" }, { salt }), id, "different paths stay distinct");
     const guard = buildToolGuard({ lockfile }, { url }, (l) => lines.push(l));
     guard.reviewToolsList(list([{ name: "ping", description: "Ping.", inputSchema: { type: "object" } }]));
     guard.reviewToolsList(list([{ name: "ping", description: "Changed.", inputSchema: { type: "object" } }]));

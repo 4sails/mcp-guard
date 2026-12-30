@@ -668,11 +668,13 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
       };
     }
   }
-  // Only an answer to a pending tools/list request is a tool list. Any other response that
-  // happens to carry result.tools (a tools/call result, a ping) is passed on unreviewed and
-  // never pinned: clients take their tools from tools/list only.
-  if (direction === "mcp->agent" && Array.isArray(parsed.result?.tools) && guard.takeListResponse?.(parsed.id) !== false) {
-    const reviewed = guard.reviewToolsList(parsed);
+  // Every response carrying result.tools is reviewed: clients match response ids loosely (the
+  // TS SDK by Number(id)), so a server can answer a tools/list with an id the proxy did not
+  // expect and still have the client show the list. Only an answer that matches exactly one
+  // pending tools/list may pin (first use); any other is reviewed with pinning off.
+  if (direction === "mcp->agent" && Array.isArray(parsed.result?.tools)) {
+    const matched = typeof guard.takeListResponse === "function" ? guard.takeListResponse(parsed.id) === true : true;
+    const reviewed = guard.reviewToolsList(parsed, { pin: matched });
     const res = inspectSingleJsonRpcMessageInner(reviewed.message, direction, options);
     return { ...res, policyRules: [...res.policyRules, ...reviewed.rules] };
   }
