@@ -162,7 +162,11 @@ export async function runSetupWizard(options = {}) {
         `Detected ${report.configs.length} MCP config file(s): ${report.summary.totalUnwrapped} unguarded stdio server(s), ${report.summary.totalWrapped} already guarded, ${report.summary.totalRemote} remote.`
       );
       for (const cfg of report.configs) {
-        if (!cfg.valid) continue;
+        if (!cfg.valid) {
+          // Never hide a config we cannot read: the user would think it is protected.
+          writeLine(`  - ${cfg.client} (${cfg.scope}): ${cfg.path} [SKIPPED: ${cfg.error}]`);
+          continue;
+        }
         writeLine(`  - ${cfg.client} (${cfg.scope}): ${cfg.path} [unguarded: ${cfg.unwrapped.length}]`);
       }
     }
@@ -220,6 +224,7 @@ export async function runSetupWizard(options = {}) {
         allowDomains,
         createdPolicyPath,
         wrappedFiles,
+        failedFiles: [],
         applied: false,
       };
     }
@@ -253,10 +258,21 @@ export async function runSetupWizard(options = {}) {
 
     writeLine("");
     writeLine("3/3 Previewing changes (secrets in env are masked):");
+    const failedFiles = [];
     for (const cfg of wrappableConfigs) {
-      const preview = applyMcpConfigTransform(cfg.path, "wrap", buildTransformOpts(cfg, false));
+      let preview;
+      try {
+        preview = applyMcpConfigTransform(cfg.path, "wrap", buildTransformOpts(cfg, false));
+      } catch (err) {
+        failedFiles.push({ path: cfg.path, error: err?.message || String(err) });
+        writeLine(`  Cannot preview ${cfg.path}: ${err?.message || err}`);
+        continue;
+      }
       if (preview.diff) {
         output.write(preview.diff);
+      }
+      if (preview.commentsPreserved === false) {
+        writeLine(`  Note: ${cfg.path} has comments that could not be kept; it will be skipped (use \`mcp-guard wrap ${cfg.path} --apply --force\`).`);
       }
     }
 
@@ -273,7 +289,16 @@ export async function runSetupWizard(options = {}) {
 
     if (shouldApply) {
       for (const cfg of wrappableConfigs) {
-        const res = applyMcpConfigTransform(cfg.path, "wrap", buildTransformOpts(cfg, true));
+        if (failedFiles.some((f) => f.path === cfg.path)) continue;
+        let res;
+        try {
+          res = applyMcpConfigTransform(cfg.path, "wrap", buildTransformOpts(cfg, true));
+        } catch (err) {
+          // Keep going: one unreadable or comment-heavy file must not leave the rest unprotected.
+          failedFiles.push({ path: cfg.path, error: err?.message || String(err) });
+          writeLine(`  Could not update ${cfg.path}: ${err?.message || err}`);
+          continue;
+        }
         if (res.applied) {
           wrappedFiles.push({ path: cfg.path, backupPath: res.backupPath, wrapped: res.wrapped });
           writeLine(`  Updated ${cfg.path} (backup: ${res.backupPath})`);
@@ -282,6 +307,9 @@ export async function runSetupWizard(options = {}) {
     }
 
     writeLine("");
+    if (failedFiles.length > 0) {
+      writeLine(`${failedFiles.length} config file(s) were left unchanged; see the messages above.`);
+    }
     if (wrappedFiles.length > 0) {
       writeLine("All set! Restart your MCP client to activate mcp-guard.");
       writeLine('Need to undo? Run "mcp-guard unwrap --auto --apply".');
@@ -289,10 +317,13 @@ export async function runSetupWizard(options = {}) {
       if (inputEnded) {
         writeLine("Input ended before an answer was given, so it was treated as No.");
       }
+      // Say why nothing changed: a refusal, failures, or genuinely nothing to do.
       writeLine(
-        shouldApply
-          ? "No changes were made to your MCP configs (nothing needed wrapping)."
-          : "No changes were made to your MCP configs. Re-run `mcp-guard setup`, or apply with `mcp-guard wrap --auto --apply`."
+        !shouldApply
+          ? "No changes were made to your MCP configs. Re-run `mcp-guard setup`, or apply with `mcp-guard wrap --auto --apply`."
+          : failedFiles.length > 0
+            ? "No changes were made to your MCP configs: every file that needed wrapping failed (see above)."
+            : "No changes were made to your MCP configs (nothing needed wrapping)."
       );
     }
 
@@ -300,6 +331,7 @@ export async function runSetupWizard(options = {}) {
       allowDomains,
       createdPolicyPath,
       wrappedFiles,
+      failedFiles,
       applied: shouldApply && wrappedFiles.length > 0,
     };
   } finally {

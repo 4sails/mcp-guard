@@ -109,10 +109,12 @@ Runtime & CI Commands:
                  [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
                  [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
                  [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                 [--block-injections] [--no-taint] [--follow-links]
+                 [--block-injections] [--no-taint] [--follow-links] [--force]
       Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
+      Reads JSONC (comments, trailing commas) and keeps comments; --force rewrites a commented file
+      without them if they cannot be kept. With --auto, a file that fails is reported and skipped.
 
-  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2] [--follow-links]
+  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2] [--follow-links] [--force]
       Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
 
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
@@ -259,11 +261,12 @@ const COMMAND_FLAGS = {
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
       "--follow-links",
+      "--force",
     ]),
   },
   unwrap: {
     value: new Set(["--server"]),
-    bool: new Set(["--auto", "--dry-run", "--apply", "--follow-links"]),
+    bool: new Set(["--auto", "--dry-run", "--apply", "--follow-links", "--force"]),
   },
   init: {
     value: new Set(["--preset"]),
@@ -743,7 +746,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
   const apply = wrapArgs.includes("--apply");
   const servers = parseCommaSeparatedFlags(wrapArgs, "--server");
 
-  const transformOpts = { apply, servers, followLinks: wrapArgs.includes("--follow-links") };
+  const transformOpts = {
+    apply,
+    servers,
+    followLinks: wrapArgs.includes("--follow-links"),
+    force: wrapArgs.includes("--force"),
+  };
   if (cmd === "wrap") {
     const proxyFlags = [];
     const allowDomains = parseCommaSeparatedFlags(wrapArgs, "--allow-domain", { lowerCase: true });
@@ -783,16 +791,25 @@ if (cmd === "wrap" || cmd === "unwrap") {
     }
   }
 
-  try {
+  {
     let anyChanged = false;
+    const failures = [];
     for (const filePath of targetPaths) {
       if (targetPaths.length > 1) {
         console.log(`\n=== ${filePath} ===`);
       }
-      const res = applyMcpConfigTransform(filePath, cmd, {
-        ...transformOpts,
-        linkRoots: linkRootsByPath.get(filePath) ?? [process.cwd(), homedir()],
-      });
+      let res;
+      try {
+        res = applyMcpConfigTransform(filePath, cmd, {
+          ...transformOpts,
+          linkRoots: linkRootsByPath.get(filePath) ?? [process.cwd(), homedir()],
+        });
+      } catch (err) {
+        // One broken file must not stop the others from being processed (or reported).
+        failures.push(filePath);
+        console.error(`Error: ${err?.message || err}`);
+        continue;
+      }
       if (res.changed) anyChanged = true;
       if (res.realPath) {
         console.log(
@@ -812,6 +829,15 @@ if (cmd === "wrap" || cmd === "unwrap") {
           `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
         );
       }
+      if (res.commentsPreserved === true) {
+        console.log("All comments in this file are kept (only the changed command/args values are rewritten).");
+      } else if (res.commentsPreserved === false) {
+        console.log(
+          apply
+            ? `Warning: --force removed ${res.commentsLost} comment(s) from this file (the .bak keeps the original).`
+            : `Note: ${res.commentsLost} comment(s) in this file could not be kept; --apply will refuse unless you add --force.`
+        );
+      }
       if (res.applied) {
         console.log(
           `Updated ${res.realPath ? `${res.realPath} (via symlink ${filePath})` : filePath} (backup saved to ${res.backupPath})`
@@ -820,13 +846,17 @@ if (cmd === "wrap" || cmd === "unwrap") {
     }
     if (!apply && anyChanged) {
       console.log("Dry run only — re-run with --apply to write changes (creates .bak backup).");
-    } else if (!anyChanged) {
+    } else if (!anyChanged && failures.length === 0) {
       console.log("No changes needed.");
     }
+    if (failures.length > 0) {
+      console.error(
+        `\n${failures.length} of ${targetPaths.length} config file(s) could not be processed and were left unchanged:`
+      );
+      for (const f of failures) console.error(`  - ${f}`);
+      process.exit(2);
+    }
     process.exit(0);
-  } catch (err) {
-    console.error(`Error: ${err?.message || err}`);
-    process.exit(2);
   }
 }
 
