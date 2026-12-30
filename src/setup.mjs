@@ -3,6 +3,7 @@
  * Uses Node.js built-in `node:readline/promises` and accepts injectable streams for testing.
  */
 import { existsSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { runDoctor } from "./doctor.mjs";
@@ -179,6 +180,8 @@ export async function runSetupWizard(options = {}) {
       return {
         apply,
         proxyFlags,
+        // Symlinked configs may only lead into the project (project configs) or the home folder.
+        linkRoots: cfg.scope === "project" ? [cwd, homeDir ?? homedir()] : [homeDir ?? homedir()],
         ...(wrapperCommand ? { wrapperCommand } : {}),
         ...(wrapperArgs ? { wrapperArgs } : {}),
       };

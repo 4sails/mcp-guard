@@ -3,7 +3,23 @@
  * Cursor (.cursor/mcp.json), Claude Desktop (claude_desktop_config.json),
  * Claude Code (.mcp.json), and VS Code (.vscode/mcp.json).
  */
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fchownSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { redactText } from "./redact.mjs";
 
 const PKG_VERSION = JSON.parse(
@@ -228,9 +244,19 @@ export function formatJsonDiff(beforeText, afterText, label = "mcp.json") {
   return `${lines.join("\n")}\n`;
 }
 
+function pathExistsNoFollow(p) {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function chooseBackupPath(filePath) {
+  // lstat, not exists: a dangling `.bak` symlink must be skipped, never written through.
   const simple = `${filePath}.bak`;
-  if (!existsSync(simple)) return simple;
+  if (!pathExistsNoFollow(simple)) return simple;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   return `${filePath}.${stamp}.bak`;
 }
@@ -259,11 +285,49 @@ function maskConfigSecretsForDiff(config, serversKey) {
   return { ...config, [serversKey]: maskedServers };
 }
 
-function writeFileAtomically(filePath, content) {
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+/**
+ * Creates `filePath` exclusively (`wx`, so an existing file or planted symlink is never
+ * followed) and writes `content` with the permission bits and, where the OS lets us, the
+ * owner of `meta` (an `fs.Stats`). `fchmod` runs after `open` because the open mode is
+ * filtered by the umask; a 0600 config must never come back 0644.
+ */
+function writeNewFileLike(filePath, content, meta) {
+  const perm = meta.mode & 0o7777;
+  const fd = openSync(filePath, "wx", perm & 0o777);
   try {
-    writeFileSync(tmpPath, content, "utf8");
-    renameSync(tmpPath, filePath);
+    if (process.platform !== "win32") {
+      fchmodSync(fd, perm);
+      const myUid = typeof process.getuid === "function" ? process.getuid() : -1;
+      const myGid = typeof process.getgid === "function" ? process.getgid() : -1;
+      if (meta.uid !== myUid || meta.gid !== myGid) {
+        try {
+          fchownSync(fd, meta.uid, meta.gid);
+        } catch {
+          // Only root may give a file away; a non-root user writing a file they can already
+          // write keeps their own ownership, which is the best that can be done.
+        }
+      }
+    }
+    writeSync(fd, content, null, "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Atomically replaces the file `filePath` points to. Symlinks are resolved first so the real
+ * file is updated and the link is left in place (dotfile managers keep configs this way);
+ * the temp file lives next to the real file so the rename never crosses a filesystem.
+ * Mode and owner are copied from the file being replaced.
+ */
+function writeFileAtomically(filePath, content) {
+  const targetPath = realpathSync(filePath);
+  const meta = statSync(targetPath);
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeNewFileLike(tmpPath, content, meta);
+    renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -272,6 +336,37 @@ function writeFileAtomically(filePath, content) {
     }
     throw err;
   }
+  return targetPath;
+}
+
+function realOrSelf(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isInside(root, p) {
+  const rel = relative(root, p);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Resolves where a config path really points. When it goes through a symlink, the target must
+ * lie under one of `linkRoots` (by default the config's own folder and the user's home), so a
+ * project that ships `.mcp.json -> /somewhere/else.json` cannot make `wrap` rewrite a file
+ * outside the project. Returns `{ realPath, viaLink, outsideRoots }`.
+ */
+function resolveLinkTarget(filePath, linkRoots) {
+  const given = resolve(filePath);
+  const realPath = realpathSync(given);
+  // Compare against the real form of the link's own folder, so /tmp vs /private/tmp (macOS)
+  // or a symlinked parent directory alone does not count as "through a link".
+  const viaLink = realPath !== join(realOrSelf(dirname(given)), basename(given));
+  if (!viaLink) return { realPath, viaLink: false, outsideRoots: false };
+  const roots = (linkRoots && linkRoots.length > 0 ? linkRoots : [dirname(given), homedir()]).map(realOrSelf);
+  return { realPath, viaLink: true, outsideRoots: !roots.some((r) => isInside(r, realPath)) };
 }
 
 /**
@@ -281,7 +376,22 @@ function writeFileAtomically(filePath, content) {
  * in the returned `diff` string without mutating the actual written config.
  */
 export function applyMcpConfigTransform(filePath, mode, options = {}) {
-  const { apply = false, maskSecrets = true, ...transformOpts } = options;
+  const {
+    apply = false,
+    maskSecrets = true,
+    followLinks = false,
+    linkRoots = null,
+    ...transformOpts
+  } = options;
+  const link = resolveLinkTarget(filePath, linkRoots);
+  if (apply && link.outsideRoots && !followLinks) {
+    const err = new Error(
+      `${filePath} is a symlink to ${link.realPath}, which is outside this project and your home folder. ` +
+        "Nothing was written. Re-run with --follow-links if you really want to change that file."
+    );
+    err.code = "SYMLINK_OUTSIDE_ROOT";
+    throw err;
+  }
   const rawBefore = readFileSync(filePath, "utf8");
   let parsed;
   try {
@@ -312,14 +422,18 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
 
   let backupPath = null;
   if (apply && result.changed) {
+    // The backup holds exactly the bytes we parsed, with the original's mode and owner, so
+    // a 0600 config with API keys in `env` does not leave a world-readable copy behind.
     backupPath = chooseBackupPath(filePath);
-    copyFileSync(filePath, backupPath);
+    writeNewFileLike(backupPath, rawBefore, statSync(filePath));
     writeFileAtomically(filePath, formattedAfter);
   }
 
   return {
     ...result,
     applied: Boolean(apply && result.changed),
+    realPath: link.viaLink ? link.realPath : null,
+    linkOutsideRoots: link.outsideRoots,
     backupPath,
     diff,
   };

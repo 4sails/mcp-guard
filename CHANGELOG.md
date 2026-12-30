@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **`wrap --apply` / `unwrap --apply` made protected configs world-readable (`src/wrap.mjs`):** the atomic temp-file-and-rename write created the new file with the default umask, so a `chmod 600` config, often holding API keys in `env`, came back `644`. The temp file and the `.bak` backup now get the original's permission bits (set with `fchmod`, so the umask cannot widen them) and, where the OS allows, its owner.
+
+### Fixed
+- **`wrap --apply` / `unwrap --apply` replaced a symlinked config with a regular file (`src/wrap.mjs`):** the symlink is now resolved with `realpathSync` and the real file is updated in place, so dotfile-managed configs stay linked. The `.bak` is created exclusively from the exact bytes that were parsed, and a dangling `.bak` symlink is skipped (a fresh timestamped name is used). The real path written is printed, and a symlinked config whose target is outside the project (for project configs) or the user's home is refused unless `--follow-links` is passed, so a cloned repository cannot make `wrap` rewrite a file elsewhere.
+
 ## [1.1.2] - 2026-12-30
 
 ### Fixed
