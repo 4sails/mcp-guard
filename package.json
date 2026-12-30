@@ -29,7 +29,7 @@
     "check": "node ./scripts/check.mjs",
     "test": "node ./scripts/test.mjs",
     "benchmark": "node ./scripts/benchmark.mjs",
-    "demo": "node ./bin/mcp-guard.mjs demo",
+    "demo": "node ./scripts/demo.mjs",
     "prepublishOnly": "npm run check && npm test"
   },
   "engines": {

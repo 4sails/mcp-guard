@@ -1,42 +1,92 @@
 # `@4sails/mcp-guard`
 
-**A lightweight, zero-dependency security proxy for MCP servers — sits between your AI assistant (Claude Code, Cursor, Claude Desktop, VS Code, Windsurf) and your MCP tools to stop leaked secrets, redact PII, enforce tool/argument rules, and flag prompt injections.**
+**Stop your AI agent from leaking or corrupting secrets through MCP tools: a zero-dependency local proxy that redacts keys before the model sees them and blocks tool calls that would send them out.**
 
-- **Works in 30 seconds — zero config required:** run `npx -y @4sails/mcp-guard doctor` and `wrap --auto` to protect your existing MCP servers automatically (with `.bak` backups and one-command undo).
-- **Zero npm dependencies:** pure Node.js 20+ ESM built-ins; runs locally with `< 0.1 ms` median frame overhead.
-- **Safe by default:**
-  - **Outbound (`AI → MCP`):** a tool call whose arguments contain an API key or other secret is **blocked** before it reaches Jira, Slack, GitHub or your filesystem, and the agent gets a clear error naming the rule (the secret is never echoed). Legitimate args like `assignee: "maria@client.com"` pass unchanged.
-  - **Inbound (`MCP → AI`):** scrubs secrets and external PII before tool responses enter your LLM context window (respecting `--allow-domain`), and wraps suspicious prompt-injection text in `[MCP_GUARD_UNTRUSTED_DATA ...]` markers without breaking legitimate tickets.
+It sits between your AI client (Claude Code, Cursor, Claude Desktop, VS Code, Windsurf) and each MCP server you already use. No account, no telemetry, no runtime dependencies; Node.js 20+ only.
 
-> **What redaction changes (read this before wrapping filesystem, git or code servers).**
-> Inbound redaction *rewrites what the model sees*: a secret in a tool result becomes
-> `[REDACTED:OPENAI_API_KEY]`, and with PII redaction on, an email becomes
-> `[REDACTED:EMAIL_ADDRESS]`. Nothing on the server side changes. But if the agent then edits
-> that content and writes it back, the placeholder would land in your file. So by default:
-> - outbound `tools/call` requests that contain a secret **or** an mcp-guard placeholder are
->   **blocked** (JSON-RPC error `-32004`, "the call was not sent, so nothing was changed"),
->   never silently rewritten. A rewritten `write_file` would "succeed" and corrupt the file.
->   Opt back into rewriting with `--rewrite-outbound-secrets` (or
->   `"redaction": { "rewriteOutboundSecrets": true }`), or let one field through with
->   `tools.allowSecretFields`;
-> - the error says which rules and fields matched and includes a ready-to-paste
->   `tools.allowSecretFields` snippet for exactly those fields (never the value). Credentials
->   published as documentation examples (AWS's `AKIAIOSFODNN7EXAMPLE` key pair, jwt.io's sample
->   token) pass outbound unchanged;
-> - `wrap` and `setup` give known filesystem/git/code servers (`@modelcontextprotocol/server-filesystem`,
->   `mcp-server-git`, `desktop-commander`, ...) `--default-no-pii`, so file contents are not filled
->   with PII placeholders. Secrets are still redacted on the way in. It is only a default: a
->   policy's `redaction.redactPii` (or `pseudonymizePii`) and an explicit `--no-pii` win. Use
->   `--keep-pii` (`wrap` or `setup`) to keep PII redaction on them;
-> - other outbound messages (responses to server requests, unparseable frames) and opt-in
->   outbound PII (`--redact-outbound-pii`) are still redacted in place.
-- **Stdio & Streamable HTTP/SSE:** protects local stdio MCP servers (`proxy`), remote HTTP/SSE servers (`http-proxy`), and CI exports (`scan`).
+- **Inbound (server → model):** API keys, tokens, private keys and (optionally) personal data in tool results are replaced with `[REDACTED:…]` before they enter the model's context.
+- **Outbound (model → server):** a tool call whose arguments contain a secret is **blocked** with a clear error, never silently rewritten.
+- **Policy:** optional `mcp-guard.json` allow/deny rules for tools and arguments, checked before a call runs.
+- **Prompt-injection tripwire:** suspicious text in tool results is marked as untrusted (best effort, see [Limits](#limits)).
 
-Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech/open-source/mcp-guard](https://4sails.tech/open-source/mcp-guard).
+## Quick start (about 60 seconds)
+
+```bash
+npx -y @4sails/mcp-guard setup
+```
+
+`setup` finds your MCP client configs, shows exactly what it will change (secrets in the preview are masked), and asks before writing anything. It keeps a `.bak` of every file and needs a terminal (use `--yes` in scripts). Then restart your MCP client.
+
+```bash
+npx -y @4sails/mcp-guard doctor                  # what is protected, what is not
+npx -y @4sails/mcp-guard unwrap --auto --apply   # undo everything
+```
+
+Prefer to review first? `npx -y @4sails/mcp-guard wrap --auto --dry-run` prints the diff and changes nothing.
+
+## See it work
+
+From a clone (`git clone https://github.com/4sails/mcp-guard && cd mcp-guard`), `npm run demo` runs the real proxy in front of a small fake filesystem server. All values are synthetic. This is its actual output, which CI checks on every change:
+
+```text
+$ npm run demo
+mcp-guard demo: agent <-> mcp-guard proxy <-> fake filesystem MCP server (synthetic values)
+
+1. agent calls read_file .env
+   server returned:  STRIPE_KEY=sk_live_51De… (a key)
+   agent received:   STRIPE_KEY=[REDACTED:STRIPE_SECRET_KEY]
+
+2. agent calls write_file .env with "STRIPE_KEY=sk_live_…"
+   mcp-guard replied: error -32004 (STRIPE_SECRET_KEY in params.arguments.content): "Blocked by mcp-guard: the arguments of "write_file" contain…"
+   server received: nothing, so .env is unchanged
+
+3. agent calls write_file notes.md with ordinary text
+   server wrote: notes.md
+```
+
+Without cloning, `npx -y @4sails/mcp-guard demo` scans a sample agency payload (secrets, PII, access control and prompt injection) in one shot.
+
+## What redaction changes
+
+Redaction **rewrites what the model sees**, not what is on the server. That matters when the agent edits files:
+
+- If the agent copies a `[REDACTED:…]` placeholder from a result and tries to write it back, the call is blocked too, so the placeholder never replaces your real value.
+- The `-32004` error names the rule and field (never the value) and includes a ready-to-paste `tools.allowSecretFields` snippet if that field is meant to carry a secret. `--rewrite-outbound-secrets` brings back the old "replace and send" behaviour.
+- `wrap` and `setup` turn PII redaction off by default for known filesystem/git/code servers (`@modelcontextprotocol/server-filesystem`, `mcp-server-git`, `desktop-commander`, …) so file contents are not filled with email placeholders. Secrets are still redacted. Your policy's `redaction.redactPii` overrides this default; `--keep-pii` keeps PII redaction on.
+- Documentation example credentials (AWS's `AKIAIOSFODNN7EXAMPLE` pair, jwt.io's sample token) pass outbound so agents can write docs and tests.
+
+## How it compares
+
+Other open-source tools work on the same problem from different angles. The table states only what each project's own documentation says (checked 2026-12-30); "not documented" means the linked page does not say, not that the feature is missing.
+
+| | mcp-guard | [Docker MCP Gateway](https://docs.docker.com/ai/mcp-gateway/) | [`mcp-gateway` (Lasso Security)](https://pypi.org/project/mcp-gateway/) | [Snyk Agent Scan](https://github.com/invariantlabs-ai/mcp-scan) (formerly mcp-scan) |
+| --- | --- | --- | --- | --- |
+| What it is | Local proxy wrapped around each MCP server (stdio or HTTP) | "Centralized proxy" that runs MCP servers in Docker containers | Python proxy that routes to MCP servers through its own tools | Scanner for agent configs and MCP tool descriptions (not a proxy) |
+| Secrets in traffic | Redacted inbound, outbound calls blocked | [`--block-secrets`](https://docs.docker.com/reference/cli/docker/mcp/gateway/gateway_run) option, on by default | Masked by its `basic` plugin | Not its job: it scans for prompt injection and tool poisoning in descriptions |
+| Personal data | Regex rules (email, phone, card, SSN, IBAN); on by default inbound, off by default for file/code servers | Not documented | Via its `presidio` plugin (extra install) | Not documented |
+| Tool / argument policy | `mcp-guard.json` allow, deny and argument rules | Access control and call logging | `--scan` blocks risky servers by reputation | Reports risks |
+| Needs | Node.js 20+; no account; no runtime dependencies | Docker Desktop with MCP Toolkit, or the `docker mcp` CLI plugin | Python 3.10+; its `lasso` plugin needs a Lasso API key | `uvx` and a `SNYK_TOKEN`; sends tool descriptions to the Agent Scan API |
+
+They combine: a scanner checks what you install, a gateway or mcp-guard checks what flows at run time. If you already run your MCP servers through Docker, its gateway may be the simpler choice; mcp-guard is for wrapping the servers you already have, in place, with nothing else installed.
+
+## Limits
+
+mcp-guard is a deterministic filter at the MCP boundary, not a sandbox. Be clear about what it does not do:
+
+- **Pattern-based detection.** It finds the secret formats its 27 rules know ([listed below](#1-deterministic-secret--pii-redaction-srcredactmjs)) plus high-entropy values next to words like `token` or `password`. It misses obfuscated secrets (base64, split across fields), keys glued to other characters (`read_sk-proj-…`) and lower-cased AWS keys; such calls are forwarded unchanged.
+- **The prompt-injection tripwire is best effort:** 20 of 26 labelled attacks caught (76.9%) in our benchmark; paraphrased, base64 and non-English attacks get through. Markers help steer the model; they do not stop a determined injection.
+- **Only MCP traffic.** Built-in shell, file and browser tools of your agent bypass MCP and therefore mcp-guard. Pair it with client-side tool approvals and OS sandboxing.
+- **No authentication.** `http-proxy` passes OAuth through unchanged (401 challenges, `WWW-Authenticate`, `/.well-known` discovery); it does not authenticate clients. It refuses foreign `Host`/`Origin` headers but is meant for `127.0.0.1` or behind an authenticating reverse proxy.
+- **Robustness.** A frame nested about 20,000 levels deep makes the stdio proxy exit (nothing is forwarded, but the session ends).
+- **Redaction changes what the model sees** (see above); some workflows need `allowSecretFields` or `--rewrite-outbound-secrets`.
+
+Found a gap? Please [report it privately](https://github.com/4sails/mcp-guard/security/advisories/new).
 
 ---
 
-## How It Works
+## Reference
+
+### How it works
 
 ```text
 ┌──────────────────────────────┐            ┌────────────────────────────────────┐            ┌────────────────────────────┐
@@ -50,33 +100,7 @@ Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech
                                             └────────────────────────────────────┘
 ```
 
----
-
-## 30-Second Quickstart (Node.js 20+)
-
-No install needed — run directly with `npx`:
-
-```bash
-# Option A: Interactive 3-step setup wizard (recommended for first-time users; needs a terminal)
-npx -y @4sails/mcp-guard setup
-
-# Option B: Non-interactive CLI workflow
-npx -y @4sails/mcp-guard doctor                                              # 1. Inspect unguarded servers
-npx -y @4sails/mcp-guard wrap --auto --dry-run --allow-domain yourcompany.com # 2. Preview changes (secrets masked)
-npx -y @4sails/mcp-guard wrap --auto --apply --allow-domain yourcompany.com   # 3. Apply atomically (.bak backup)
-npx -y @4sails/mcp-guard unwrap --auto --apply                                # Undo cleanly anytime
-
-# Option C: Launch the zero-dependency local Web Dashboard (127.0.0.1 offline)
-npx -y @4sails/mcp-guard ui --port 8788
-```
-
-Want to see it in action first without touching any config?
-
-```bash
-npx -y @4sails/mcp-guard demo
-```
-
-### Install Options
+### Install options
 
 | Use case | Command |
 | --- | --- |
@@ -87,14 +111,14 @@ npx -y @4sails/mcp-guard demo
 
 > Packaging note: `mcp-guard wrap` pins `@4sails/mcp-guard@<version>` by default when using `npx`; pass `--global` if you installed `mcp-guard` globally via `npm install -g`. A contributor reference Homebrew formula is also included in [`packaging/homebrew/`](./packaging/homebrew/README.md).
 
-### Documentation Guides
+### Guides
 
 - **[Getting Started & Client Paths](./docs/getting-started.md)** — `setup`, `doctor`, `wrap --auto`, `ui`, Cursor / Claude / VS Code / Windsurf setup
 - **[Declarative Policy Guide (`mcp-guard.json`)](./docs/policy-guide.md)** — allow/deny globs, `argConstraints`, `customRules`, `rehydrateOutboundPii`, `policy test`
-- **[Remote Streamable HTTP / SSE Proxy Guide](./docs/http-proxy.md)** — OAuth 2.1, per-session PII isolation, SSRF protection, Docker deployment
+- **[Remote Streamable HTTP / SSE Proxy Guide](./docs/http-proxy.md)** — OAuth pass-through (mcp-guard does not authenticate clients itself), per-session PII isolation, SSRF protection, Docker deployment
 - **[CI Scanning & Audit Log Guide](./docs/ci-scanning.md)** — GitHub Actions integration, exit codes, `mcp-guard audit`
 
-### Manual Setup (If You Prefer Editing `mcp.json` Yourself)
+### Manual setup (editing `mcp.json` yourself)
 
 All examples below use the **taint-by-default** stance so suspicious external comments are quarantined with `[MCP_GUARD_UNTRUSTED_DATA ...]` markers without hiding legitimate tickets:
 
@@ -151,9 +175,7 @@ claude mcp add guarded-github -- \
 
 > Opt into strict blocking only when needed (`--block-injections`, which blocks only on `critical` exfiltration/extraction rules or `>= 2` distinct high-confidence rules via `--block-min-rules`).
 
----
-
-## Measured Benchmarks (Reproducible in CI)
+### Measured benchmarks (reproducible in CI)
 
 Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) against **350 public Apache Kafka JIRA issues & `dev@kafka.apache.org` emails** (`530.7 KB`, Apache License 2.0), 8 engineering edge-case probes, 24 planted synthetic secrets, and 26 labelled prompt-injection attacks:
 
@@ -167,22 +189,21 @@ Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) aga
 | **Labelled prompt-injection tripwire catch rate** | **20 / 26 (76.9%)** | **23.1% miss rate:** catches structured, reworded, AI-reader, delimiter, and obfuscated attacks; intentionally misses subtle paraphrased, base64, and non-English social engineering (regex tripwires are not a semantic classifier) |
 | **Proxy frame inspection latency (`inspectFrame`)** | **0.05 ms p50 · 0.14 ms p95 · 0.29 ms p99** | Full JSON parse + secret scan + injection scan + serialize across 350 Kafka JSON-RPC frames (`15.0 MB/s` on Apple Silicon; CI enforces `< 2 ms` p50 / `< 15 ms` p99 on shared runners) |
 
----
 
-## Capabilities & Scope
+### Capabilities in detail
 
-### 1. Deterministic Secret & PII Redaction (`src/redact.mjs`)
+#### 1. Deterministic Secret & PII Redaction (`src/redact.mjs`)
 - **Cloud & DevOps:** AWS Access Keys (`AKIA`/`ASIA`) & context-anchored AWS Secret Access Keys, GCP API Keys (`AIza...`), GitHub classic & fine-grained PATs, GitLab tokens (`glpat-`, `gloas-`, `gldt-`, `glrt-`, `glcbt-`), Atlassian/Jira API tokens (`AT[A-Z]TT3x...`), npm & PyPI tokens.
 - **AI Providers:** Anthropic (`sk-ant-...`), OpenAI (`sk-...` / `sk-proj-...`), OpenRouter (`sk-or-v1-...`), Google Gemini (`GEMINI_API_KEY=AIza...`), Mistral (`MISTRAL_API_KEY=...`), Groq (`gsk_...`), Hugging Face (`hf_...`), Perplexity (`pplx-...`), xAI (`xai-...`).
 - **Infra & Auth:** Slack tokens & webhooks, Stripe keys, JWTs, Bearer tokens, full/encrypted/truncated PEM private keys, database & password-only URIs (`postgres://`, `mysql://`, `mongodb+srv://`, `redis://:pass@host`, `rediss://`, `amqps://`), plus context-anchored Shannon entropy detection (`HIGH_ENTROPY_SECRET`).
 - **Payload Safety & Session PII Pseudonymization (`src/pseudonymize.mjs`):** Case-insensitive `allowEmailDomains`, IPv4/semver-safe phone matching, Luhn-validated credit cards (`CREDIT_CARD`), SSA-validated US SSNs (`US_SSN`), ISO 13616 MOD-97 IBANs (`IBAN`), opt-in session-scoped deterministic PII pseudonymization (`--pseudonymize-pii` / `createPiiPseudonymizer()`, mapping distinct contacts to `[EMAIL_1]`, `[EMAIL_2]`, `[PHONE_1]`, `[CARD_1]`, `[SSN_1]`, `[IBAN_1]` with optional outbound re-hydration via `--rehydrate-outbound-pii` or per-tool policy globs while keeping all secrets strictly one-way `[REDACTED:...]`), safe object-key redaction with collision disambiguation, JSON-RPC 2.0 envelope preservation, `WeakSet` cycle protection, and linear-time ReDoS tests (`test/redos.test.mjs`).
 
-### 2. Prompt-Injection Early-Warning Tripwire (`src/injection.mjs`)
+#### 2. Prompt-Injection Early-Warning Tripwire (`src/injection.mjs`)
 - Designed as a fast, deterministic **early-warning tripwire** — not an LLM classifier (see the measured `20/26` catch rate and `23.1%` miss rate on subtle natural-language/base64/multilingual attacks in the benchmark table above).
 - Normalizes NFKC homoglyphs and strips zero-width/bidi/invisible characters before matching; detects instruction overrides, text addressed directly to an AI reader (`Note to AI assistants...`), role/turn hijacks, credential file uploads, shell exfiltration, LLM control tokens (`<|im_start|>`), attributed/pseudo XML control tags, and Unicode Tag smuggling (`U+E0000..U+E007F`).
 - **Taint by default (`taintUntrusted: true`):** wraps only flagged string fields in `[MCP_GUARD_UNTRUSTED_DATA ...]` markers (escaping spoofed closing tags) while leaving clean sibling items intact. Opt out with `--no-taint` or escalate with `--block-injections [--block-min-rules 2] [--injection-threshold <low|medium|high|critical>]`.
 
-### 3. Declarative `mcp-guard.json` Policy Engine & Citation-Scope ACLs (`src/policy.mjs`, `src/acl.mjs`)
+#### 3. Declarative `mcp-guard.json` Policy Engine & Citation-Scope ACLs (`src/policy.mjs`, `src/acl.mjs`)
 - **Pre-execution tool & argument firewall (`--policy mcp-guard.json`):** Blocks disallowed tools and out-of-scope arguments with a JSON-RPC `-32002` error **before** they reach the upstream MCP server (and logs the block to `--audit-log`). Supports `tools.allow`, `tools.deny` (deny always wins), `tools.argConstraints` (exact values, globs, nested dot-paths, fail-closed on missing args), and per-tool secret exceptions (`tools.allowSecretFields`) for tools that legitimately accept credentials.
 
 ```json
@@ -210,15 +231,14 @@ Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) aga
 
 - **Fail-closed citation-scope ACL gate (`filterFactsForPrincipal`, `guardMcpResponse`):** Intersects fact citations against the caller's permitted Jira/Slack/Git scopes — dropping uncited or unauthorized facts, stripping private citations, and failing closed (`sanitized: null`, `report.acl.blocked: true`, `report.safe: false`) on unrecognized payload shapes. Verified against portable shared vectors in [`test/fixtures/acl-vectors.json`](./test/fixtures/acl-vectors.json).
 
-### 4. Bidirectional Stdio + Streamable HTTP/SSE Proxy & Audit Log (`src/proxy.mjs`, `src/http-proxy.mjs`, `src/audit.mjs`)
+#### 4. Bidirectional Stdio + Streamable HTTP/SSE Proxy & Audit Log (`src/proxy.mjs`, `src/http-proxy.mjs`, `src/audit.mjs`)
 - **Stdio proxy (`mcp-guard proxy`):** Supports both **NDJSON** and **`Content-Length`** framing (recalculating UTF-8 byte lengths after redaction) with a bounded `16 MiB` default `maxFrameBytes` DoS cap plus JSON-RPC batch arrays.
 - **Streamable HTTP / SSE proxy (`mcp-guard http-proxy`):** Built with zero-dep `node:http` and `fetch`, binding to `127.0.0.1` by default — protects remote Streamable HTTP & legacy SSE MCP servers (GitHub, Linear, Atlassian, Stripe) using the exact same `mcp-guard.json` policy engine, outbound secret blocking, inbound redaction, SSE event taint/blocking, and `--audit-log` core.
 - Never fails open on unparseable frames; drains streams cleanly on exit; handles `ENOENT`, `EPIPE`, `SIGINT`, and `SIGTERM`.
 - Pass `--audit-log <path.jsonl>` to record append-only structured events (`{ ts, dir, method, tool, action, rules, secretHashes, latencyMs }`) with one-way SHA-256 secret fingerprints (never raw secrets) and `tools/call` request→response tool correlation, then inspect them with `mcp-guard audit <path.jsonl>`.
 
----
 
-## CLI Usage
+### CLI usage
 
 ```bash
 # Built-in multi-client agency demo
@@ -258,9 +278,8 @@ cat mcp-transcript.jsonl | npx -y @4sails/mcp-guard scan - --taint-untrusted
 npx -y @4sails/mcp-guard --version
 ```
 
----
 
-## Programmatic API (ESM + TypeScript)
+### Programmatic API (ESM + TypeScript)
 
 Install as a zero-dependency library (ships with TypeScript declarations in [`src/index.d.ts`](./src/index.d.ts)):
 
@@ -284,15 +303,15 @@ const { sanitized, report } = guardMcpResponse(rawPayload, {
 console.log(report.secretsAndPiiRedacted, report.injectionAlerts, report.taintedPaths);
 ```
 
-### SemVer & Public API Stability (`v1.x`)
+#### SemVer and public API stability (`v1.x`)
 
-As of `v1.0.0`, all 48 exports declared in [`src/index.d.ts`](./src/index.d.ts) and the CLI flags / `mcp-guard.json` schema (`mcp-guard.schema.json`) follow **Semantic Versioning 2.0.0**:
+As of `v1.0.0`, all exports (49 in v1.2.0) declared in [`src/index.d.ts`](./src/index.d.ts) and the CLI flags / `mcp-guard.json` schema (`mcp-guard.schema.json`) follow **Semantic Versioning 2.0.0**:
 - **Core DLP & Pseudonymization:** `guardMcpResponse`, `redactText`, `redactPayload`, `createPiiPseudonymizer`, `compileSafeRegex`, `hashSecret`, `shannonEntropy`, `isValidLuhn`, `isValidIban`, `SECRET_RULES`, `PII_RULES`, `PII_PSEUDONYM_PREFIX`.
 - **Policy & Citation ACLs:** `validatePolicy`, `loadPolicyFile`, `evaluateToolCallPolicy`, `getOutboundSecretSkipPaths`, `matchGlob`, `generateStarterPolicy`, `POLICY_PRESETS`, `filterFactsForPrincipal`.
 - **Injection Tripwire:** `detectPromptInjection`, `taintUntrustedPayload`, `normalizeForInjectionScan`, `INJECTION_PATTERNS`, `SEVERITY_RANK`.
-- **Transports, Audit, Onboarding & Local UI:** `runStdioProxy`, `startHttpProxy`, `inspectFrame`, `createFrameParser`, `encodeFrame`, `createSseParser`, `encodeSseEvent`, `resolveSpawnSpec`, `DEFAULT_MAX_FRAME_BYTES`, `buildAuditEntry`, `createAuditLogger`, `summarizeAuditLog`, `formatAuditSummary`, `wrapMcpConfig`, `unwrapMcpConfig`, `isWrappedServer`, `formatJsonDiff`, `applyMcpConfigTransform`, `discoverMcpConfigs`, `runDoctor`, `formatDoctorReport`, `runSetupWizard`, `startUiServer`.
+- **Transports, Audit, Onboarding & Local UI:** `runStdioProxy`, `startHttpProxy`, `inspectFrame`, `createFrameParser`, `encodeFrame`, `createSseParser`, `encodeSseEvent`, `resolveSpawnSpec`, `DEFAULT_MAX_FRAME_BYTES`, `buildAuditEntry`, `createAuditLogger`, `summarizeAuditLog`, `formatAuditSummary`, `wrapMcpConfig`, `unwrapMcpConfig`, `isWrappedServer`, `formatJsonDiff`, `applyMcpConfigTransform`, `discoverMcpConfigs`, `runDoctor`, `formatDoctorReport`, `runSetupWizard`, `startUiServer`, `formatCodeServerNote`.
 
-### Local Development & Verification
+#### Local development
 
 ```bash
 git clone https://github.com/4sails/mcp-guard.git
@@ -300,17 +319,6 @@ cd mcp-guard
 npm run check && npm test && npm run benchmark
 ```
 
----
-
-## Threat Model & Non-Goals
-
-`mcp-guard` protects the **MCP tool boundary** (stdio and Streamable HTTP/SSE traffic between your AI client and MCP servers):
-
-- **What it enforces deterministically:** pre-execution tool/argument policy blocks (`mcp-guard.json`), outbound secret blocking (opt-in rewriting), inbound secret/PII redaction or session pseudonymization, fail-closed citation-scope ACLs, bounded frame sizes, and secret-free JSONL audit logging.
-- **What it treats as best-effort early warning:** regex/Unicode prompt-injection detection (`20/26` on our benchmark, `23.1%` documented miss rate). Taint markers (`[MCP_GUARD_UNTRUSTED_DATA ...]`) help steer the model but are not a cryptographic sandbox against every LLM override.
-- **Out of scope:** direct local shell, file-system, or browser tools built into your coding agent (Claude Code, Cursor) that bypass MCP entirely. Pair `mcp-guard` with least-privilege OAuth scopes, OS sandboxing, and client-side tool approvals.
-
----
 
 ## Contributing & Security
 
