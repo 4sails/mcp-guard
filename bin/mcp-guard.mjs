@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   guardMcpResponse,
@@ -104,10 +105,10 @@ Runtime & CI Commands:
                  [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
                  [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
                  [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                 [--block-injections] [--no-taint]
+                 [--block-injections] [--no-taint] [--follow-links]
       Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
 
-  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2]
+  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2] [--follow-links]
       Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
 
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
@@ -247,11 +248,12 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--follow-links",
     ]),
   },
   unwrap: {
     value: new Set(["--server"]),
-    bool: new Set(["--auto", "--dry-run", "--apply"]),
+    bool: new Set(["--auto", "--dry-run", "--apply", "--follow-links"]),
   },
   init: {
     value: new Set(["--preset"]),
@@ -703,6 +705,7 @@ if (cmd === "wrap" || cmd === "unwrap") {
   }
 
   let targetPaths;
+  let linkRootsByPath = new Map();
   if (autoDiscover) {
     const discovered = discoverMcpConfigs({ onlyExisting: true });
     if (discovered.length === 0) {
@@ -712,7 +715,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
       console.log('Run "mcp-guard doctor" for diagnostics, or pass a specific path: mcp-guard wrap <path/to/mcp.json> --dry-run');
       process.exit(0);
     }
+    // A symlinked config may only lead into the project (for project configs) or the user's
+    // home; anything else needs --follow-links (a cloned repo could plant such a link).
     targetPaths = discovered.map((d) => d.path);
+    linkRootsByPath = new Map(
+      discovered.map((d) => [d.path, d.scope === "project" ? [process.cwd(), homedir()] : [homedir()]])
+    );
   } else if (configPath) {
     targetPaths = [configPath];
   } else {
@@ -725,7 +733,7 @@ if (cmd === "wrap" || cmd === "unwrap") {
   const apply = wrapArgs.includes("--apply");
   const servers = parseCommaSeparatedFlags(wrapArgs, "--server");
 
-  const transformOpts = { apply, servers };
+  const transformOpts = { apply, servers, followLinks: wrapArgs.includes("--follow-links") };
   if (cmd === "wrap") {
     const proxyFlags = [];
     const allowDomains = parseCommaSeparatedFlags(wrapArgs, "--allow-domain", { lowerCase: true });
@@ -771,8 +779,17 @@ if (cmd === "wrap" || cmd === "unwrap") {
       if (targetPaths.length > 1) {
         console.log(`\n=== ${filePath} ===`);
       }
-      const res = applyMcpConfigTransform(filePath, cmd, transformOpts);
+      const res = applyMcpConfigTransform(filePath, cmd, {
+        ...transformOpts,
+        linkRoots: linkRootsByPath.get(filePath) ?? [process.cwd(), homedir()],
+      });
       if (res.changed) anyChanged = true;
+      if (res.realPath) {
+        console.log(
+          `Note: ${filePath} is a symlink; the file ${apply ? "written" : "that would be written"} is ${res.realPath}` +
+            (res.linkOutsideRoots ? " (outside this project and your home: --apply needs --follow-links)." : ".")
+        );
+      }
       if (res.diff) {
         process.stdout.write(res.diff);
       }
@@ -786,7 +803,9 @@ if (cmd === "wrap" || cmd === "unwrap") {
         );
       }
       if (res.applied) {
-        console.log(`Updated ${filePath} (backup saved to ${res.backupPath})`);
+        console.log(
+          `Updated ${res.realPath ? `${res.realPath} (via symlink ${filePath})` : filePath} (backup saved to ${res.backupPath})`
+        );
       }
     }
     if (!apply && anyChanged) {

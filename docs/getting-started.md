@@ -43,6 +43,14 @@ npx -y @4sails/mcp-guard wrap --auto --apply --allow-domain yourcompany.com
 npx -y @4sails/mcp-guard unwrap --auto --apply
 ```
 
+`wrap --apply` and `unwrap --apply` keep each config's permissions and owner (a `chmod 600`
+file stays `600`, and so does its `.bak`). If a config is a symlink (for example into a
+dotfiles repo), the file it points to is updated, the symlink is left in place, and mcp-guard
+prints the real path it wrote; the `.bak` is written next to the path you passed. A project
+config (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) may only link to a file inside the
+project or your home folder, and a global config only into your home folder. Anything else is
+refused (a cloned repository could ship such a link) unless you pass `--follow-links`.
+
 ## 3. Local Web Dashboard (`mcp-guard ui`)
 
 Inspect discovered MCP servers, dry-run `mcp-guard.json` policies, test redaction/prompt-injection rules live, and visualize JSONL audit logs in your browser (bound to `127.0.0.1` only, 100% offline):
