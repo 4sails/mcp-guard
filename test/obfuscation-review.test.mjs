@@ -158,3 +158,18 @@ test("F6 Indic and CJK prose with combining marks stays cheap", { skip: UNDER_CO
   t = performance.now(); redactText(s); const on = performance.now() - t;
   assert.ok(on < 3 * off + 200, `on ${on.toFixed(0)} ms vs off ${off.toFixed(0)} ms`);
 });
+
+// Split budget (lead decision): the first 512 KiB of a payload's sibling strings, counted once
+// per field; past that split detection stops (documented fail-open) and the cost stays bounded.
+test("F3 split budget: found within the first 512 KiB, not past it, worst case bounded", { skip: UNDER_COVERAGE }, () => {
+  const hintFields = (n) => Array.from({ length: n }, () => "key=" + "abcdefghij".repeat(6));
+  const within = [...hintFields(7900), GH.slice(0, 20), GH.slice(20)]; // ~494 KiB before the split
+  assert.ok(redactPayload(within).findings.some((f) => f.ruleId === "GITHUB_TOKEN" && f.obfuscation === "split"));
+  const past = [...hintFields(8400), GH.slice(0, 20), GH.slice(20)]; // ~525 KiB before the split
+  assert.ok(!redactPayload(past).findings.some((f) => f.obfuscation === "split"), "budget is 512 KiB, as documented");
+  const worst = hintFields(31000); // ~1.9 MiB of fields that all pass the anchor gate
+  const t0 = performance.now();
+  redactPayload(worst);
+  const ms = performance.now() - t0;
+  assert.ok(ms < 3000, `worst-case split pass took ${ms.toFixed(0)} ms`);
+});

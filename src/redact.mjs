@@ -1001,7 +1001,7 @@ function redactStringInternal(text, normalized, contextKey = null) {
 const SPLIT_TAIL_CHARS = 256;
 const SPLIT_WINDOW_CHARS = 512;
 const SPLIT_MAX_PIECES = 8;
-const SPLIT_SCAN_BUDGET = 2_000_000;
+const SPLIT_SCAN_BUDGET = 512 * 1024;
 const SPLIT_ANCHOR_EDGE = 64;
 
 /** Continuation that looks like part of a credential rather than an ordinary next word. */
