@@ -297,6 +297,31 @@ function buildPolicyDeniedError(id, tool, ruleId, reason) {
 }
 
 const PII_RULE_IDS = new Set(PII_RULES.map((r) => r.id));
+
+/**
+ * JSON-RPC method names are case-sensitive, but servers are not always strict about it; match
+ * `tools/call` loosely so `TOOLS/CALL` cannot skip tools.deny or the outbound secret check.
+ */
+function isToolsCallMethod(method) {
+  return typeof method === "string" && method.trim().toLowerCase() === "tools/call";
+}
+
+// Credentials published as examples in official documentation (AWS IAM docs, jwt.io). Agents
+// copy them into READMEs and tests; they unlock nothing, so outbound tool calls carrying them
+// are neither blocked nor rewritten. Exact matches only. Inbound redaction is unchanged.
+const DOCUMENTATION_EXAMPLE_CREDENTIALS = [
+  ["AKIA", "IOSFODNN7EXAMPLE"].join(""),
+  ["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYEXAMPLEKEY"].join("/"),
+  ["je7MtGbClwBF", "2Zp9Utk", "h3yCo8nvbEXAMPLEKEY"].join("/"),
+  [
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ",
+    "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+  ].join("."),
+];
+const DOCUMENTATION_EXAMPLE_PATTERNS = DOCUMENTATION_EXAMPLE_CREDENTIALS.map(
+  (v) => new RegExp(`^${v.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`)
+);
 // mcp-guard's own one-way secret placeholder, as written into redacted tool results.
 const REDACTION_PLACEHOLDER_RE = /\[REDACTED:[A-Za-z0-9_.-]{1,64}\]/;
 const MAX_LISTED_LOCATIONS = 5;
@@ -330,8 +355,21 @@ function findPlaceholderPaths(node, path, skipPaths, out, depth = 0) {
  * secret or any part of it.
  */
 function buildOutboundSecretError(id, tool, secretFindings, placeholders) {
-  const toolLabel = tool ? `"${tool}"` : "this tool";
+  // A secret used as the tool *name* (path params.name) must not come back through the label.
+  const nameIsSecret = secretFindings.some((f) => f.path === "params.name" || f.path.startsWith("params.name."));
+  const safeTool = tool && !nameIsSecret ? tool : null;
+  const toolLabel = safeTool ? JSON.stringify(safeTool) : "this tool";
   const rules = [...new Set(secretFindings.map((f) => f.ruleId))];
+  // Ready-to-paste exemption: the field paths as tools.allowSecretFields expects them
+  // (relative to params.arguments when inside it). Paths only, never values.
+  const fields = [
+    ...new Set(
+      [...secretFindings.map((f) => f.path), ...placeholders.map((p) => p.path)]
+        .filter((p) => p && p.startsWith("params.") && !p.startsWith("params.name"))
+        .map((p) => (p.startsWith("params.arguments.") ? p.slice("params.arguments.".length) : p))
+    ),
+  ];
+  const allowSecretFields = safeTool && fields.length > 0 ? { [safeTool]: fields } : null;
   const parts = [];
   if (secretFindings.length > 0) {
     const where = secretFindings
@@ -354,7 +392,10 @@ function buildOutboundSecretError(id, tool, secretFindings, placeholders) {
     "The call was not sent, so nothing was changed. Keep secrets out of tool arguments " +
     "(for example, reference an environment variable), edit around redacted values instead of " +
     "rewriting them, allow the field with tools.allowSecretFields in mcp-guard.json, or start " +
-    "mcp-guard with --rewrite-outbound-secrets to send the call with secrets replaced by placeholders.";
+    "mcp-guard with --rewrite-outbound-secrets to send the call with secrets replaced by placeholders." +
+    (allowSecretFields
+      ? ` To allow exactly these fields for this tool, add to mcp-guard.json: ${JSON.stringify({ tools: { allowSecretFields } })}`
+      : "");
   return {
     jsonrpc: "2.0",
     id,
@@ -364,7 +405,8 @@ function buildOutboundSecretError(id, tool, secretFindings, placeholders) {
       data: {
         blockedBy: "mcp-guard",
         reason: "outbound_secret",
-        tool: tool || null,
+        tool: safeTool,
+        allowSecretFields,
         rules,
         paths: [...new Set(secretFindings.map((f) => f.path))],
         placeholders: placeholders.map((p) => p.path),
@@ -392,7 +434,7 @@ function shouldRehydrateOutbound(parsed, rehydrateOutboundPii) {
     if (
       !parsed ||
       typeof parsed !== "object" ||
-      parsed.method !== "tools/call" ||
+      !isToolsCallMethod(parsed.method) ||
       typeof parsed.params?.name !== "string"
     ) {
       return false;
@@ -428,7 +470,7 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     Boolean(policy) &&
     parsed !== null &&
     typeof parsed === "object" &&
-    parsed.method === "tools/call";
+    isToolsCallMethod(parsed.method);
 
   const toolName =
     isOutboundToolCall &&
@@ -479,7 +521,10 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     allowEmailDomains,
     disabledRules,
     customRules,
-    allowPatterns,
+    allowPatterns:
+      direction === "agent->mcp"
+        ? [...(allowPatterns ?? []), ...DOCUMENTATION_EXAMPLE_PATTERNS]
+        : allowPatterns,
     skipPaths,
   });
 
@@ -494,7 +539,7 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     parsed !== null &&
     typeof parsed === "object" &&
     !Array.isArray(parsed) &&
-    parsed.method === "tools/call"
+    isToolsCallMethod(parsed.method)
   ) {
     const callTool = typeof parsed.params?.name === "string" ? parsed.params.name : "";
     const callSkip = skipPaths ?? (policy ? getOutboundSecretSkipPaths(callTool, policy) : null);
@@ -802,7 +847,7 @@ export function inspectFrame(raw, direction, options = {}) {
       const itemMethod =
         item && typeof item === "object" && typeof item.method === "string" ? item.method : null;
       const itemTool =
-        itemMethod === "tools/call" &&
+        isToolsCallMethod(itemMethod) &&
         item.params &&
         typeof item.params === "object" &&
         typeof item.params.name === "string"
@@ -865,7 +910,7 @@ export function inspectFrame(raw, direction, options = {}) {
       ? parsed.method
       : null;
   const tool =
-    method === "tools/call" &&
+    isToolsCallMethod(method) &&
     parsed.params &&
     typeof parsed.params === "object" &&
     typeof parsed.params.name === "string"

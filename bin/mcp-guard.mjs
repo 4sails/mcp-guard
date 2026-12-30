@@ -17,6 +17,7 @@ import {
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,
+  formatCodeServerNote,
   runSetupWizard,
   startUiServer,
   SEVERITY_RANK,
@@ -78,7 +79,7 @@ function printHelp() {
   console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
 Quick Start (30 seconds):
-  mcp-guard setup [--local]
+  mcp-guard setup [--local] [--keep-pii]
       Interactive 3-step onboarding wizard (detects MCP configs, configures email domain & policy, wraps safely).
 
   mcp-guard doctor [--policy <mcp-guard.json>] [--json]
@@ -186,7 +187,7 @@ function suggestCommand(input) {
 const COMMAND_FLAGS = {
   setup: {
     value: new Set(),
-    bool: new Set(["--local", "--global"]),
+    bool: new Set(["--local", "--global", "--keep-pii"]),
   },
   doctor: {
     value: new Set(["--policy"]),
@@ -212,6 +213,7 @@ const COMMAND_FLAGS = {
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
       "--rewrite-outbound-secrets",
+      "--default-no-pii",
     ]),
   },
   "http-proxy": {
@@ -234,6 +236,7 @@ const COMMAND_FLAGS = {
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
       "--rewrite-outbound-secrets",
+      "--default-no-pii",
     ]),
   },
   wrap: {
@@ -535,6 +538,7 @@ if (cmd === "setup") {
   const setupOpts = {
     input: process.stdin,
     output: process.stdout,
+    keepPii: setupArgs.includes("--keep-pii"),
   };
   if (setupArgs.includes("--local")) {
     setupOpts.wrapperCommand = "node";
@@ -782,13 +786,8 @@ if (cmd === "wrap" || cmd === "unwrap") {
         console.log(
           `Summary: wrapped=${res.wrapped.length} already_wrapped=${res.alreadyWrapped.length} skipped=${res.skipped.length}`
         );
-        if (res.noPiiDefaulted && res.noPiiDefaulted.length > 0) {
-          console.log(
-            `Note: ${res.noPiiDefaulted.join(", ")} look like filesystem/git/code servers, so they get --no-pii: ` +
-              "PII placeholders in file contents would be written back into your files. Secrets are still " +
-              "redacted, and secret-carrying writes are blocked. Use --keep-pii to keep PII redaction on them."
-          );
-        }
+        const note = formatCodeServerNote(res.noPiiDefaulted, "--keep-pii");
+        if (note) console.log(note);
       } else {
         console.log(
           `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
@@ -948,6 +947,8 @@ function parseProxyFlags(flags) {
     auditLog,
     allowEmailDomains: allowDomains ?? undefined,
     redactPii: flags.includes("--no-pii") ? false : undefined,
+    // Written by `wrap` for filesystem/git/code servers: a default that a policy overrides.
+    defaultRedactPii: flags.includes("--default-no-pii") ? false : undefined,
     redactOutboundPii: flags.includes("--redact-outbound-pii") ? true : undefined,
     rewriteOutboundSecrets: flags.includes("--rewrite-outbound-secrets") ? true : undefined,
     pseudonymizePii: flags.includes("--pseudonymize-pii") ? true : undefined,

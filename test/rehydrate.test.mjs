@@ -13,7 +13,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = resolve(__dirname, "../bin/mcp-guard.mjs");
 const MOCK_SERVER_PATH = resolve(__dirname, "./fixtures/mock-mcp-server.mjs");
 
-const SYNTHETIC_AWS = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+const SYNTHETIC_AWS = ["AKIA", "Q7Z2M4K8P1R5T9W3"].join(""); // not AWS's documentation key, which passes outbound on purpose
 const SYNTHETIC_STRIPE = ["sk", "live", "51N9xFakeStripeKeyValue987654321"].join("_");
 
 test("createPiiPseudonymizer rehydrateText/rehydratePayload restore known PII tokens, ignore unknown/secret tokens, and reset cleanly", () => {

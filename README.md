@@ -19,10 +19,15 @@
 >   Opt back into rewriting with `--rewrite-outbound-secrets` (or
 >   `"redaction": { "rewriteOutboundSecrets": true }`), or let one field through with
 >   `tools.allowSecretFields`;
-> - `wrap` gives known filesystem/git/code servers (`@modelcontextprotocol/server-filesystem`,
->   `mcp-server-git`, `desktop-commander`, ...) `--no-pii`, so file contents are not filled with
->   PII placeholders. Secrets are still redacted on the way in. Use `--keep-pii` to keep PII
->   redaction on them;
+> - the error says which rules and fields matched and includes a ready-to-paste
+>   `tools.allowSecretFields` snippet for exactly those fields (never the value). Credentials
+>   published as documentation examples (AWS's `AKIAIOSFODNN7EXAMPLE` key pair, jwt.io's sample
+>   token) pass outbound unchanged;
+> - `wrap` and `setup` give known filesystem/git/code servers (`@modelcontextprotocol/server-filesystem`,
+>   `mcp-server-git`, `desktop-commander`, ...) `--default-no-pii`, so file contents are not filled
+>   with PII placeholders. Secrets are still redacted on the way in. It is only a default: a
+>   policy's `redaction.redactPii` (or `pseudonymizePii`) and an explicit `--no-pii` win. Use
+>   `--keep-pii` (`wrap` or `setup`) to keep PII redaction on them;
 > - other outbound messages (responses to server requests, unparseable frames) and opt-in
 >   outbound PII (`--redact-outbound-pii`) are still redacted in place.
 - **Stdio & Streamable HTTP/SSE:** protects local stdio MCP servers (`proxy`), remote HTTP/SSE servers (`http-proxy`), and CI exports (`scan`).

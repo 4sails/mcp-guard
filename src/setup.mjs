@@ -6,7 +6,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { runDoctor } from "./doctor.mjs";
-import { applyMcpConfigTransform } from "./wrap.mjs";
+import { applyMcpConfigTransform, formatCodeServerNote } from "./wrap.mjs";
 import { POLICY_PRESETS, generateStarterPolicy } from "./policy.mjs";
 
 function parseYesNo(raw, defaultValue = true) {
@@ -75,6 +75,7 @@ export async function runSetupWizard(options = {}) {
     env,
     wrapperCommand,
     wrapperArgs,
+    keepPii = false,
   } = options;
 
   const writeLine = (line = "") => {
@@ -179,6 +180,8 @@ export async function runSetupWizard(options = {}) {
       return {
         apply,
         proxyFlags,
+        // Same default as `wrap`: file/code servers get --default-no-pii unless --keep-pii.
+        codeServerNoPii: !keepPii,
         ...(wrapperCommand ? { wrapperCommand } : {}),
         ...(wrapperArgs ? { wrapperArgs } : {}),
       };
@@ -191,6 +194,8 @@ export async function runSetupWizard(options = {}) {
       if (preview.diff) {
         output.write(preview.diff);
       }
+      const note = formatCodeServerNote(preview.noPiiDefaulted, "`mcp-guard setup --keep-pii`");
+      if (note) writeLine(`  ${note}`);
     }
 
     const confirmAnswer = await prompter.ask(

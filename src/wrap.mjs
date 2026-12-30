@@ -28,8 +28,8 @@ function findServersKey(config) {
 
 // Servers whose tools read and write files or repositories. PII redaction on their results
 // puts placeholders such as [REDACTED:EMAIL_ADDRESS] into file contents the agent then edits
-// and writes back, so `wrap` gives them `--no-pii` by default (secrets stay redacted, and
-// writes carrying secrets or placeholders are blocked by the proxy).
+// and writes back, so `wrap` gives them `--default-no-pii` (secrets stay redacted, writes
+// carrying secrets or placeholders are blocked, and a policy's `redactPii` still wins).
 const CODE_SERVER_PACKAGES = [
   "@modelcontextprotocol/server-filesystem",
   "@modelcontextprotocol/server-git",
@@ -72,6 +72,20 @@ export function isCodeServer(entry) {
     }
   }
   return false;
+}
+
+/**
+ * The note `wrap` and `setup` print for servers that got `--default-no-pii`, or `null`.
+ * `optOut` names how to turn it off in that command (`--keep-pii`).
+ */
+export function formatCodeServerNote(names, optOut = "--keep-pii") {
+  if (!Array.isArray(names) || names.length === 0) return null;
+  return (
+    `Note: ${names.join(", ")} look like filesystem/git/code servers, so PII redaction off by default ` +
+    "for them (PII placeholders in file contents would be written back into your files). Secrets are " +
+    "still redacted, writes carrying secrets are blocked, and a policy's redaction.redactPii still wins. " +
+    `Use ${optOut} to keep PII redaction on them.`
+  );
 }
 
 /**
@@ -149,7 +163,8 @@ export function wrapMcpConfig(config, options = {}) {
     const origArgs = Array.isArray(entry.args) ? entry.args : [];
     const entryFlags = [...proxyFlags];
     if (codeServerNoPii && !piiChosen && isCodeServer(entry)) {
-      entryFlags.push("--no-pii");
+      // Not `--no-pii`: that flag would beat a policy's `redaction.redactPii: true`.
+      entryFlags.push("--default-no-pii");
       noPiiDefaulted.push(name);
     }
     nextServers[name] = {

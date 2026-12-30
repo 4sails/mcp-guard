@@ -6,12 +6,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspectFrame } from "../src/proxy.mjs";
-import { startHttpProxy, validatePolicy, wrapMcpConfig } from "../src/index.mjs";
+import { runSetupWizard, startHttpProxy, validatePolicy, wrapMcpConfig } from "../src/index.mjs";
+import { resolveInspectOptions } from "../src/proxy-core.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = resolve(__dirname, "../bin/mcp-guard.mjs");
@@ -168,7 +169,7 @@ test("http-proxy: a blocked call is answered locally and never reaches upstream"
   }
 });
 
-test("wrap defaults filesystem/git/code servers to --no-pii unless PII flags were chosen", () => {
+test("wrap defaults filesystem/git/code servers to --default-no-pii unless PII flags were chosen", () => {
   const config = {
     mcpServers: {
       fs: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/repo"] },
@@ -182,15 +183,16 @@ test("wrap defaults filesystem/git/code servers to --no-pii unless PII flags wer
   const res = wrapMcpConfig(config, { wrapperCommand: "mcp-guard", wrapperArgs: [] });
   const flagsOf = (name) => res.config.mcpServers[name].args.slice(0, res.config.mcpServers[name].args.indexOf("--"));
   for (const name of ["fs", "fsPinned", "git", "gitPy", "dc"]) {
-    assert.ok(flagsOf(name).includes("--no-pii"), `${name} should default to --no-pii`);
+    assert.ok(flagsOf(name).includes("--default-no-pii"), `${name} should get the low-priority default`);
+    assert.ok(!flagsOf(name).includes("--no-pii"), "never the explicit flag, which would beat a policy");
   }
-  assert.ok(!flagsOf("jira").includes("--no-pii"));
+  assert.ok(!flagsOf("jira").includes("--default-no-pii"));
   assert.deepEqual(res.noPiiDefaulted.sort(), ["dc", "fs", "fsPinned", "git", "gitPy"]);
 
   const chosen = wrapMcpConfig(config, { wrapperCommand: "mcp-guard", wrapperArgs: [], proxyFlags: ["--pseudonymize-pii"] });
-  assert.ok(!chosen.config.mcpServers.fs.args.includes("--no-pii"), "explicit PII choice wins");
+  assert.ok(!chosen.config.mcpServers.fs.args.includes("--default-no-pii"), "explicit PII choice wins");
   const kept = wrapMcpConfig(config, { wrapperCommand: "mcp-guard", wrapperArgs: [], codeServerNoPii: false });
-  assert.ok(!kept.config.mcpServers.fs.args.includes("--no-pii"));
+  assert.ok(!kept.config.mcpServers.fs.args.includes("--default-no-pii"));
 });
 
 test("CLI: wrap --keep-pii opts out of the code-server default and the proxy accepts --rewrite-outbound-secrets", () => {
@@ -214,14 +216,14 @@ test("CLI: wrap --keep-pii opts out of the code-server default and the proxy acc
     return (async () => {
       let r = await run(["wrap", cfg, "--apply", "--global"]);
       assert.equal(r.code, 0, r.out);
-      assert.match(r.out, /--no-pii/);
-      assert.ok(JSON.parse(readFileSync(cfg, "utf8")).mcpServers.fs.args.includes("--no-pii"));
+      assert.match(r.out, /PII redaction off by default/);
+      assert.ok(JSON.parse(readFileSync(cfg, "utf8")).mcpServers.fs.args.includes("--default-no-pii"));
 
       writeFileSync(cfg, JSON.stringify(base));
       r = await run(["wrap", cfg, "--apply", "--global", "--keep-pii", "--rewrite-outbound-secrets"]);
       assert.equal(r.code, 0, r.out);
       const args = JSON.parse(readFileSync(cfg, "utf8")).mcpServers.fs.args;
-      assert.ok(!args.includes("--no-pii"));
+      assert.ok(!args.includes("--default-no-pii"));
       assert.ok(args.includes("--rewrite-outbound-secrets"));
       assert.ok(!args.includes("--keep-pii"), "--keep-pii is a wrap option, not a proxy flag");
     })().finally(() => rmSync(dir, { recursive: true, force: true }));
@@ -257,4 +259,109 @@ test("stdio proxy --audit-log records a blocked outbound secret as blocked, with
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// --- review round (#64): policy beats wrap's default, setup parity, case, examples, snippet ---
+
+test("--default-no-pii is a default only: a policy's redaction choice and explicit flags win", () => {
+  const p = (redaction) => validatePolicy({ redaction });
+  assert.equal(resolveInspectOptions({ defaultRedactPii: false }).redactPii, false);
+  assert.equal(resolveInspectOptions({ defaultRedactPii: false, policy: p({ redactPii: true }) }).redactPii, true);
+  assert.equal(resolveInspectOptions({ defaultRedactPii: false, policy: p({ pseudonymizePii: true }) }).redactPii, true);
+  assert.equal(resolveInspectOptions({ defaultRedactPii: false, pseudonymizePii: true }).redactPii, true);
+  assert.equal(resolveInspectOptions({ defaultRedactPii: false, policy: p({ redactPii: false }) }).redactPii, false);
+  assert.equal(resolveInspectOptions({ redactPii: false, policy: p({ redactPii: true }) }).redactPii, false, "explicit --no-pii wins");
+  assert.equal(resolveInspectOptions({}).redactPii, true);
+});
+
+test("CLI: proxy --default-no-pii with a policy that sets redactPii:true still redacts PII for the model", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-defpii-"));
+  try {
+    const policyFile = join(dir, "mcp-guard.json");
+    writeFileSync(policyFile, JSON.stringify({ redaction: { redactPii: true } }));
+    const ask = call(61, "jira_get_issue", { key: "HBR-1" });
+    const withPolicy = await runProxy(["--default-no-pii", "--policy", policyFile], [ask]);
+    assert.ok(!withPolicy.stdout.includes("maria@client.com"), withPolicy.stdout + withPolicy.stderr);
+    const without = await runProxy(["--default-no-pii"], [ask]);
+    assert.ok(without.stdout.includes("maria@client.com"), "without a policy the default applies");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("setup prints the code-server note and keepPii keeps PII redaction", async () => {
+  for (const keepPii of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), "mcp-guard-setup-pii-"));
+    try {
+      const home = join(dir, "home");
+      const cwd = join(dir, "project");
+      mkdirSync(join(home, ".cursor"), { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+      const cfg = join(home, ".cursor", "mcp.json");
+      writeFileSync(cfg, JSON.stringify({ mcpServers: { fs: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/r"] } } }));
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let out = "";
+      output.on("data", (c) => {
+        out += c.toString("utf8");
+      });
+      input.end("\nn\ny\n");
+      await runSetupWizard({ input, output, homeDir: home, cwd, platform: "linux", env: {}, interactive: true, keepPii });
+      const args = JSON.parse(readFileSync(cfg, "utf8")).mcpServers.fs.args;
+      assert.equal(args.includes("--default-no-pii"), !keepPii);
+      if (!keepPii) {
+        assert.match(out, /fs .*PII redaction off by default/);
+        assert.match(out, /--keep-pii/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("the tools/call method is matched case-insensitively for blocking and tools.deny", () => {
+  const upper = (name, args) =>
+    JSON.stringify({ jsonrpc: "2.0", id: 71, method: "TOOLS/CALL", params: { name, arguments: args } });
+  const blocked = inspectFrame(upper("write_file", { content: OPENAI_KEY }), "agent->mcp", {});
+  assert.equal(blocked.action, "secret_blocked");
+  const policy = validatePolicy({ tools: { deny: ["*_delete*"] } });
+  const denied = inspectFrame(upper("jira_delete_issue", {}), "agent->mcp", { policy });
+  assert.equal(denied.action, "policy_denied");
+});
+
+test("published example credentials (AWS docs, jwt.io) pass outbound unchanged instead of blocking", () => {
+  const examples = {
+    aws: ["AKIA", "IOSFODNN7EXAMPLE"].join(""),
+    awsSecret: `aws_secret_access_key = ${["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYEXAMPLEKEY"].join("/")}`,
+    jwt: [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ",
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ].join("."),
+  };
+  for (const [k, value] of Object.entries(examples)) {
+    const res = inspectFrame(call(72, "write_file", { path: "docs.md", content: `Example: ${value}` }), "agent->mcp", {});
+    assert.equal(res.action, "forward", k);
+    assert.equal(JSON.parse(res.output).params.arguments.content, `Example: ${value}`, `${k} must not be rewritten`);
+  }
+  // A real-looking key of the same shape still blocks.
+  const real = inspectFrame(call(73, "write_file", { content: ["AKIA", "Q7Z2M4K8P1R5T9W3"].join("") }), "agent->mcp", {});
+  assert.equal(real.action, "secret_blocked");
+});
+
+test("the -32004 message includes a ready-to-paste allowSecretFields snippet and never the secret", () => {
+  const res = inspectFrame(call(74, "write_file", { path: ".env", content: `K=${OPENAI_KEY}` }), "agent->mcp", {});
+  const reply = JSON.parse(res.repliesToClient[0]);
+  assert.ok(
+    reply.error.message.includes('{"tools":{"allowSecretFields":{"write_file":["content"]}}}'),
+    reply.error.message
+  );
+  assert.deepEqual(reply.error.data.allowSecretFields, { write_file: ["content"] });
+  assert.ok(!res.repliesToClient[0].includes(OPENAI_KEY));
+
+  // A secret used as the tool *name* must not be echoed through the tool label or snippet.
+  const named = inspectFrame(call(75, OPENAI_KEY, { a: 1 }), "agent->mcp", {});
+  assert.equal(named.action, "secret_blocked");
+  assert.ok(!named.repliesToClient[0].includes(OPENAI_KEY));
+  assert.ok(!named.repliesToClient[0].includes(OPENAI_KEY.slice(0, 12)));
 });

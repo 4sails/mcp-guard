@@ -156,7 +156,7 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
 
   try {
     const sampleStripe = ["sk", "live", "51N9xVaultAllowedSecretKey1234567890"].join("_");
-    const sampleAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const sampleAws = ["AKIA", "Q7Z2M4K8P1R5T9W3"].join(""); // not AWS's documentation key, which passes outbound on purpose
 
     const reqDeniedTool = JSON.stringify({
       jsonrpc: "2.0",
@@ -224,7 +224,7 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
     // Audit log recorded both policy blocks and zero raw secrets
     const auditText = readFileSync(auditFile, "utf8");
     assert.ok(!auditText.includes("51N9xVaultAllowed"));
-    assert.ok(!auditText.includes("IOSFODNN7EXAMPLE"));
+    assert.ok(!auditText.includes("Q7Z2M4K8P1R5T9W3"));
     const entries = auditText
       .trim()
       .split("\n")

@@ -260,6 +260,11 @@ export interface PolicyDecision {
 
 export interface InspectFrameOptions {
   redactPii?: boolean;
+  /**
+   * Used when neither `redactPii` nor the policy (`redaction.redactPii`, `pseudonymizePii`,
+   * `rehydrateOutboundPii`) chooses: `false` is what `--default-no-pii` sets. Default `true`.
+   */
+  defaultRedactPii?: boolean;
   redactOutboundPii?: boolean;
   /**
    * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
@@ -403,8 +408,9 @@ export interface WrapConfigOptions {
   proxyFlags?: string[];
   servers?: string[] | null;
   /**
-   * Add `--no-pii` to known filesystem/git/code servers when `proxyFlags` makes no PII choice
-   * (CLI `--keep-pii` turns this off). Default `true`.
+   * Add `--default-no-pii` (a default that a policy's `redaction.redactPii` overrides) to known
+   * filesystem/git/code servers when `proxyFlags` makes no PII choice (CLI `--keep-pii` turns
+   * this off). Default `true`.
    */
   codeServerNoPii?: boolean;
 }
@@ -424,7 +430,7 @@ export interface WrapConfigResult {
   wrapped: string[];
   alreadyWrapped: string[];
   skipped: WrapSkippedServer[];
-  /** Servers that got `--no-pii` because they look like filesystem/git/code servers. */
+  /** Servers that got `--default-no-pii` because they look like filesystem/git/code servers. */
   noPiiDefaulted: string[];
   changed: boolean;
 }
@@ -624,6 +630,8 @@ export declare function formatJsonDiff(
   afterText: string,
   label?: string
 ): string;
+/** The note printed for servers that got `--default-no-pii`, or `null` when there are none. */
+export declare function formatCodeServerNote(names: string[] | null | undefined, optOut?: string): string | null;
 export declare function applyMcpConfigTransform(
   filePath: string,
   mode: "wrap" | "unwrap",
@@ -693,6 +701,8 @@ export interface SetupWizardOptions extends DiscoverMcpConfigsOptions {
   output?: Writable;
   wrapperCommand?: string;
   wrapperArgs?: string[];
+  /** Keep PII redaction on filesystem/git/code servers (CLI `setup --keep-pii`). Default `false`. */
+  keepPii?: boolean;
 }
 
 export interface SetupWizardResult {

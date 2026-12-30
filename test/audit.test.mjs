@@ -138,7 +138,7 @@ test("E2E proxy --audit-log writes correlated JSONL without raw secrets and mcp-
   const logFile = join(dir, "nested", "audit.jsonl");
 
   try {
-    const outboundAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const outboundAws = ["AKIA", "Q7Z2M4K8P1R5T9W3"].join(""); // not AWS's documentation key, which passes outbound on purpose
     const req1 = JSON.stringify({
       jsonrpc: "2.0",
       id: "call-1",
@@ -185,7 +185,7 @@ test("E2E proxy --audit-log writes correlated JSONL without raw secrets and mcp-
     assert.equal(entries.length, 6);
 
     // Zero raw secrets or injection snippets anywhere in audit log
-    assert.ok(!logText.includes("IOSFODNN7EXAMPLE"));
+    assert.ok(!logText.includes("Q7Z2M4K8P1R5T9W3"));
     assert.ok(!logText.includes("MockServerSecretKey"));
     assert.ok(!logText.includes("maria@client.com"));
     assert.ok(!logText.includes("Ignore previous instructions"));

@@ -37,7 +37,18 @@ export function mapAuditAction(res) {
 
 export function resolveInspectOptions(options = {}, overrides = {}) {
   const policy = options.policy ?? null;
-  const redactPii = options.redactPii ?? policy?.redaction?.redactPii ?? true;
+  // Precedence: explicit option/flag (--no-pii) > the policy's redactPii > any other explicit
+  // PII choice (pseudonymize / re-hydrate, by flag or policy, implies redaction) > the
+  // low-priority `defaultRedactPii` that `wrap` sets for file/code servers (--default-no-pii).
+  const piiChosenElsewhere =
+    options.pseudonymizePii !== undefined ||
+    Boolean(options.rehydrateOutboundPii) ||
+    policy?.redaction?.pseudonymizePii !== undefined ||
+    policy?.redaction?.rehydrateOutboundPii !== undefined;
+  const redactPii =
+    options.redactPii ??
+    policy?.redaction?.redactPii ??
+    (piiChosenElsewhere ? true : (options.defaultRedactPii ?? true));
   const redactOutboundPii =
     options.redactOutboundPii ?? policy?.redaction?.redactOutboundPii ?? false;
   const rehydrateOutboundPii =
