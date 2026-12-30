@@ -184,7 +184,12 @@ test("http-proxy rejects a foreign Host header (DNS rebinding), including on hea
     for (const path of ["/mcp", "/_mcp-guard/health"]) {
       const r = await rawRequest(port, { path, headers: { Host: `evil.example:${port}`, Accept: "text/event-stream" } });
       assert.equal(r.status, 403, `${path} must be refused`);
-      assert.ok(!r.body.includes("mcp.example.com"), "must not leak the upstream URL");
+      // Exactly the static refusal: nothing else (such as the upstream URL) is in the body.
+      assert.deepEqual(JSON.parse(r.body), {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32000, message: "Forbidden: Host not allowed by mcp-guard." },
+      });
     }
     assert.equal(upstream.calls.length, 0);
   });
