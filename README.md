@@ -34,7 +34,7 @@ Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech
 No install needed — run directly with `npx`:
 
 ```bash
-# Option A: Interactive 3-step setup wizard (recommended for first-time users)
+# Option A: Interactive 3-step setup wizard (recommended for first-time users; needs a terminal)
 npx -y @4sails/mcp-guard setup
 
 # Option B: Non-interactive CLI workflow

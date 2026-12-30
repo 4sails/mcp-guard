@@ -72,6 +72,8 @@ test("runSetupWizard walks through domain, starter policy, diff preview, and ato
       cwd,
       platform: "darwin",
       env: {},
+      // PassThrough is not a TTY; the wizard refuses non-interactive input unless told otherwise.
+      interactive: true,
     });
 
     assert.deepEqual(res.allowDomains, ["agency.dev"]);
