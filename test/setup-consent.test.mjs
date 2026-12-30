@@ -5,7 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -181,5 +181,28 @@ test("CLI: `mcp-guard setup --yes` applies without a TTY", async () => {
     assert.equal(existsSync(`${fx.cfgPath}.bak`), true);
   } finally {
     rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("setup says why nothing changed when every file that needed wrapping failed", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-setup-allfail-"));
+  try {
+    const home = join(dir, "home");
+    const cwd = join(dir, "project");
+    const outside = join(dir, "outside");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "victim.json"), ORIGINAL);
+    // A project config linked outside the project and home is refused on apply (#61).
+    symlinkSync(join(outside, "victim.json"), join(cwd, ".mcp.json"));
+    const { res, out } = await runWizard({ dir, home, cwd, cfgPath: join(cwd, ".mcp.json") }, "\nn\ny\n", { interactive: true });
+    assert.equal(res.applied, false);
+    assert.equal(res.failedFiles.length, 1);
+    assert.ok(!out.includes("nothing needed wrapping"), out);
+    assert.match(out, /every file that needed wrapping failed/);
+    assert.equal(readFileSync(join(outside, "victim.json"), "utf8"), ORIGINAL);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
