@@ -191,6 +191,11 @@ export interface PolicyToolsConfig {
 export interface PolicyRedactionConfig {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -202,6 +207,11 @@ export interface PolicyRedactionConfig {
 export interface RawPolicyRedactionConfig {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -250,7 +260,17 @@ export interface PolicyDecision {
 
 export interface InspectFrameOptions {
   redactPii?: boolean;
+  /**
+   * Used when neither `redactPii` nor the policy (`redaction.redactPii`, `pseudonymizePii`,
+   * `rehydrateOutboundPii`) chooses: `false` is what `--default-no-pii` sets. Default `true`.
+   */
+  defaultRedactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   pseudonymizer?: PiiPseudonymizer | null;
   rehydrateOutboundPii?: boolean | string[];
@@ -266,7 +286,15 @@ export interface InspectFrameOptions {
 }
 
 export interface InspectFrameResult {
-  action: "ignore" | "forward" | "replace" | "drop" | "drop_and_reply" | "tainted" | "policy_denied";
+  action:
+    | "ignore"
+    | "forward"
+    | "replace"
+    | "drop"
+    | "drop_and_reply"
+    | "tainted"
+    | "policy_denied"
+    | "secret_blocked";
   output: string | null;
   repliesToUpstream: string[];
   repliesToClient: string[];
@@ -391,6 +419,12 @@ export interface WrapConfigOptions {
   wrapperArgs?: string[];
   proxyFlags?: string[];
   servers?: string[] | null;
+  /**
+   * Add `--default-no-pii` (a default that a policy's `redaction.redactPii` overrides) to known
+   * filesystem/git/code servers when `proxyFlags` makes no PII choice (CLI `--keep-pii` turns
+   * this off). Default `true`.
+   */
+  codeServerNoPii?: boolean;
 }
 
 export interface UnwrapConfigOptions {
@@ -408,6 +442,8 @@ export interface WrapConfigResult {
   wrapped: string[];
   alreadyWrapped: string[];
   skipped: WrapSkippedServer[];
+  /** Servers that got `--default-no-pii` because they look like filesystem/git/code servers. */
+  noPiiDefaulted: string[];
   changed: boolean;
 }
 
@@ -631,6 +667,8 @@ export declare function formatJsonDiff(
   afterText: string,
   label?: string
 ): string;
+/** The note printed for servers that got `--default-no-pii`, or `null` when there are none. */
+export declare function formatCodeServerNote(names: string[] | null | undefined, optOut?: string): string | null;
 export declare function applyMcpConfigTransform(
   filePath: string,
   mode: "wrap" | "unwrap",
@@ -708,6 +746,8 @@ export interface SetupWizardOptions extends DiscoverMcpConfigsOptions {
    * `assumeYes` is not set, the wizard rejects with `code === "SETUP_NOT_INTERACTIVE"`.
    */
   interactive?: boolean;
+  /** Keep PII redaction on filesystem/git/code servers (CLI `setup --keep-pii`). Default `false`. */
+  keepPii?: boolean;
 }
 
 export interface SetupWizardResult {

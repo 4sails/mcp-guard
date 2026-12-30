@@ -55,6 +55,7 @@ import {
   unwrapMcpConfig,
   formatJsonDiff,
   applyMcpConfigTransform,
+  formatCodeServerNote,
 } from "./wrap.mjs";
 import {
   discoverMcpConfigs,
@@ -107,6 +108,7 @@ export {
   unwrapMcpConfig,
   formatJsonDiff,
   applyMcpConfigTransform,
+  formatCodeServerNote,
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,

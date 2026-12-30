@@ -1,13 +1,13 @@
 /**
  * Zero-dependency interactive onboarding wizard (`mcp-guard setup`).
- * Uses Node.js built-in `node:readline/promises` and accepts injectable streams for testing.
+ * Uses Node.js built-in `node:readline` and accepts injectable streams for testing.
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { runDoctor } from "./doctor.mjs";
-import { applyMcpConfigTransform } from "./wrap.mjs";
+import { applyMcpConfigTransform, formatCodeServerNote } from "./wrap.mjs";
 import { POLICY_PRESETS, generateStarterPolicy } from "./policy.mjs";
 
 /**
@@ -117,6 +117,7 @@ export async function runSetupWizard(options = {}) {
     wrapperArgs,
     assumeYes = false,
     interactive = Boolean(input?.isTTY),
+    keepPii = false,
   } = options;
 
   if (!interactive && !assumeYes) {
@@ -251,6 +252,8 @@ export async function runSetupWizard(options = {}) {
         proxyFlags,
         // Symlinked configs may only lead into the project (project configs) or the home folder.
         linkRoots: cfg.scope === "project" ? [cwd, homeDir ?? homedir()] : [homeDir ?? homedir()],
+        // Same default as `wrap`: file/code servers get --default-no-pii unless --keep-pii.
+        codeServerNoPii: !keepPii,
         ...(wrapperCommand ? { wrapperCommand } : {}),
         ...(wrapperArgs ? { wrapperArgs } : {}),
       };
@@ -274,6 +277,8 @@ export async function runSetupWizard(options = {}) {
       if (preview.commentsPreserved === false) {
         writeLine(`  Note: ${cfg.path} has comments that could not be kept; it will be skipped (use \`mcp-guard wrap ${cfg.path} --apply --force\`).`);
       }
+      const note = formatCodeServerNote(preview.noPiiDefaulted, "`mcp-guard setup --keep-pii`");
+      if (note) writeLine(`  ${note}`);
     }
 
     let shouldApply;

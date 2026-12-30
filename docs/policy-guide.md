@@ -59,6 +59,7 @@ Generated files reference `mcp-guard.schema.json` (Draft 2020-12) for inline aut
 3. **`tools.argConstraints`** fails closed on missing or mismatched arguments and evaluates against **re-hydrated outbound arguments** without ever leaking raw PII in `-32002` deny messages.
 4. **`redaction.customRules`** are validated at load time with `compileSafeRegex()` to reject nested quantifiers, backreferences, and ReDoS patterns. Custom rules are always one-way redacted (`[REDACTED:<ID>]`).
 5. **`redaction.rehydrateOutboundPii`** restores only previously issued session PII tokens (like `[EMAIL_1]`) for permitted tools, while newly introduced raw PII (when `redactOutboundPii: true`) and all secrets are always scrubbed first.
+6. **Outbound secrets block the call by default.** A `tools/call` whose arguments contain a detected secret (built-in or `customRules`), or an mcp-guard `[REDACTED:...]` placeholder copied from an earlier result, is answered with JSON-RPC error `-32004` and never sent, because a rewritten argument would silently corrupt whatever the tool writes. Fields listed in **`tools.allowSecretFields`** for that tool are exempt (a secret elsewhere in the same call still blocks it). **`redaction.rewriteOutboundSecrets: true`** (CLI `--rewrite-outbound-secrets`) restores the older behaviour of sending the call with secrets replaced by placeholders. PII in outbound arguments is only touched when `redactOutboundPii` is on, and is then rewritten, not blocked.
 
 ## 4. Test Rules Offline Before Deploying
 

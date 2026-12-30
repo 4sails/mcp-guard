@@ -18,6 +18,7 @@ import {
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,
+  formatCodeServerNote,
   runSetupWizard,
   startUiServer,
   SEVERITY_RANK,
@@ -81,7 +82,7 @@ function printHelp() {
   console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
 Quick Start (30 seconds):
-  mcp-guard setup [--local | --global] [--yes]
+  mcp-guard setup [--local | --global] [--yes] [--keep-pii]
       Interactive 3-step onboarding wizard (detects MCP configs, configures email domain & policy, wraps safely).
       Needs a terminal; --yes applies the defaults without prompts (no domains, no policy file).
 
@@ -109,7 +110,8 @@ Runtime & CI Commands:
                  [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
                  [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
                  [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                 [--block-injections] [--no-taint] [--follow-links] [--force]
+                 [--rewrite-outbound-secrets] [--keep-pii] [--block-injections] [--no-taint]
+                 [--follow-links] [--force]
       Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
       Reads JSONC (comments, trailing commas) and keeps comments; --force rewrites a commented file
       without them if they cannot be kept. With --auto, a file that fails is reported and skipped.
@@ -120,14 +122,16 @@ Runtime & CI Commands:
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
                   [--block-min-rules <n>] [--injection-threshold <low|medium|high|critical>] [--no-pii]
                   [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                  [--rewrite-outbound-secrets]
                   [--allow-domain agency.dev] [--audit-log <path.jsonl>] -- <upstream-mcp-command> [args...]
-      Wrap any stdio MCP server directly on stdin/stdout.
+      Wrap any stdio MCP server directly on stdin/stdout. Tool calls whose arguments contain a secret
+      are blocked with an error (never silently rewritten) unless --rewrite-outbound-secrets is set.
 
   mcp-guard http-proxy --upstream <https://...> [--port 8787] [--host 127.0.0.1]
                        [--policy <mcp-guard.json>] [--audit-log <path.jsonl>] [--allow-domain agency.dev]
                        [--taint-untrusted | --no-taint] [--block-injections] [--block-min-rules <n>]
                        [--injection-threshold <low|medium|high|critical>] [--no-pii] [--pseudonymize-pii]
-                       [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                       [--rehydrate-outbound-pii] [--redact-outbound-pii] [--rewrite-outbound-secrets]
                        [--allow-host name1,name2] [--allow-origin http://localhost:6274] [--forward-cookies]
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
       Refuses foreign Host headers and browser Origins other than its own or --allow-origin (403);
@@ -195,7 +199,7 @@ function suggestCommand(input) {
 const COMMAND_FLAGS = {
   setup: {
     value: new Set(),
-    bool: new Set(["--local", "--global", "--yes", "-y"]),
+    bool: new Set(["--local", "--global", "--yes", "-y", "--keep-pii"]),
   },
   doctor: {
     value: new Set(["--policy"]),
@@ -220,6 +224,8 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
+      "--default-no-pii",
     ]),
   },
   "http-proxy": {
@@ -244,6 +250,8 @@ const COMMAND_FLAGS = {
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
       "--forward-cookies",
+      "--rewrite-outbound-secrets",
+      "--default-no-pii",
     ]),
   },
   wrap: {
@@ -262,6 +270,8 @@ const COMMAND_FLAGS = {
       "--redact-outbound-pii",
       "--follow-links",
       "--force",
+      "--rewrite-outbound-secrets",
+      "--keep-pii",
     ]),
   },
   unwrap: {
@@ -546,6 +556,7 @@ if (cmd === "setup") {
     input: process.stdin,
     output: process.stdout,
     assumeYes: setupArgs.includes("--yes") || setupArgs.includes("-y"),
+    keepPii: setupArgs.includes("--keep-pii"),
   };
   if (setupArgs.includes("--local")) {
     setupOpts.wrapperCommand = "node";
@@ -777,10 +788,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
     ]) {
       if (wrapArgs.includes(boolFlag)) proxyFlags.push(boolFlag);
     }
     transformOpts.proxyFlags = proxyFlags;
+    transformOpts.codeServerNoPii = !wrapArgs.includes("--keep-pii");
 
     if (wrapArgs.includes("--local")) {
       transformOpts.wrapperCommand = "node";
@@ -824,6 +837,8 @@ if (cmd === "wrap" || cmd === "unwrap") {
         console.log(
           `Summary: wrapped=${res.wrapped.length} already_wrapped=${res.alreadyWrapped.length} skipped=${res.skipped.length}`
         );
+        const note = formatCodeServerNote(res.noPiiDefaulted, "--keep-pii");
+        if (note) console.log(note);
       } else {
         console.log(
           `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
@@ -998,7 +1013,10 @@ function parseProxyFlags(flags) {
     auditLog,
     allowEmailDomains: allowDomains ?? undefined,
     redactPii: flags.includes("--no-pii") ? false : undefined,
+    // Written by `wrap` for filesystem/git/code servers: a default that a policy overrides.
+    defaultRedactPii: flags.includes("--default-no-pii") ? false : undefined,
     redactOutboundPii: flags.includes("--redact-outbound-pii") ? true : undefined,
+    rewriteOutboundSecrets: flags.includes("--rewrite-outbound-secrets") ? true : undefined,
     pseudonymizePii: flags.includes("--pseudonymize-pii") ? true : undefined,
     rehydrateOutboundPii: flags.includes("--rehydrate-outbound-pii") ? true : undefined,
     blockInjections: flags.includes("--block-injections") ? true : undefined,

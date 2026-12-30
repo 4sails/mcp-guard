@@ -12,7 +12,7 @@ import {
 } from "../src/index.mjs";
 
 const SAMPLE_STRIPE = ["sk", "live", "51N9xHttpMockServerSecretKey123456"].join("_");
-const SAMPLE_AWS = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+const SAMPLE_AWS = ["AKIA", "Q7Z2M4K8P1R5T9W3"].join(""); // not AWS's documentation key, which passes outbound on purpose
 
 function startMockUpstream() {
   const receivedCalls = [];
@@ -205,6 +205,9 @@ test("HTTP/SSE proxy enforces bidirectional redaction, policy ACLs, SSE taint/bl
     taintUntrusted: true,
     blockInjections: false,
     maxFrameBytes: 8192,
+    // Exercises the opt-in rewrite mode (outbound secret scrubbed and forwarded); the default
+    // blocking mode is covered in test/outbound-secrets.test.mjs.
+    rewriteOutboundSecrets: true,
   });
 
   try {
@@ -349,7 +352,7 @@ test("HTTP/SSE proxy enforces bidirectional redaction, policy ACLs, SSE taint/bl
 
   // 9. Audit log contains correlated tool names and ZERO raw secrets or auth headers
   const auditText = readFileSync(auditFile, "utf8");
-  assert.ok(!auditText.includes("IOSFODNN7EXAMPLE"));
+  assert.ok(!auditText.includes("Q7Z2M4K8P1R5T9W3"));
   assert.ok(!auditText.includes("51N9xHttpMockServer"));
   assert.ok(!auditText.includes("test-header-token"));
   const entries = auditText
