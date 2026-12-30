@@ -251,3 +251,29 @@ test("a symlinked parent folder that leads outside the roots is refused too (.cu
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the linked-parent check also works when the root is given in real form and the path via a link", { skip: !POSIX }, () => {
+  const dir = tmp();
+  try {
+    const realA = join(dir, "realA");
+    const outside = join(dir, "outside");
+    mkdirSync(join(realA, "proj"), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(outside, "mcp.json"), CONFIG);
+    symlinkSync(realA, join(dir, "linkA")); // like macOS /tmp -> /private/tmp
+    symlinkSync(outside, join(realA, "proj", ".cursor")); // the planted parent link
+    const viaLink = join(dir, "linkA", "proj", ".cursor", "mcp.json");
+    assert.throws(
+      () => applyMcpConfigTransform(viaLink, "wrap", { apply: true, linkRoots: [join(realA, "proj")] }),
+      (err) => err.code === "SYMLINK_OUTSIDE_ROOT"
+    );
+    assert.equal(readFileSync(join(outside, "mcp.json"), "utf8"), CONFIG);
+    // And a plain file reached the same way is fine and not reported as a link.
+    writeFileSync(join(realA, "proj", "plain.json"), CONFIG);
+    const ok = applyMcpConfigTransform(join(dir, "linkA", "proj", "plain.json"), "wrap", { apply: true, linkRoots: [join(realA, "proj")] });
+    assert.equal(ok.applied, true);
+    assert.equal(ok.realPath, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

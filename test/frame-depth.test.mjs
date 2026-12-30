@@ -154,3 +154,100 @@ test("CLI scan and the UI playground reject an over-deep payload cleanly", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- recheck round: replies to the server, http stderr, no full parse, linked-root check ----
+
+const SAMPLING_SERVER = resolve(dirname(fileURLToPath(import.meta.url)), "fixtures/sampling-server.mjs");
+
+test("stdio: an agent's too-deep answer to a server request becomes -32005 for the server", async () => {
+  const r = await runProxy(
+    [SAMPLING_SERVER],
+    [`{"jsonrpc":"2.0","id":"s1","result":${nest(20000, "1")}}`, '{"jsonrpc":"2.0","id":3,"method":"ping"}']
+  );
+  const lines = r.stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const got = lines.find((m) => m.method === "notifications/message")?.params?.data;
+  assert.deepEqual(got, { gotReplyFor: "s1", errorCode: -32005 }, r.stdout + r.stderr);
+  assert.ok(lines.some((m) => m.id === 3 && m.result?.ok), "the session goes on");
+});
+
+test("http-proxy: a too-deep agent answer reaches upstream as -32005, and deep server frames are logged", async () => {
+  const received = [];
+  let mode = "json";
+  const stderr = new PassThrough();
+  let err = "";
+  stderr.on("data", (c) => {
+    err += c;
+  });
+  const handle = await startHttpProxy({
+    upstream: "https://mcp.example.com/mcp",
+    port: 0,
+    stderr,
+    fetchImpl: async (_url, init) => {
+      received.push(String(init?.body ?? ""));
+      if (mode === "json") {
+        return new Response(`{"jsonrpc":"2.0","id":5,"result":${nest(20000, "1")}}`, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (mode === "sse") {
+        return new Response(`event: message\ndata: {"jsonrpc":"2.0","id":6,"result":${nest(20000, "1")}}\n\n`, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response(null, { status: 202 });
+    },
+  });
+  const post = (body) =>
+    fetch(`${handle.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body,
+    });
+  try {
+    assert.equal((await (await post('{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"t","arguments":{}}}')).json()).error.code, -32005);
+    mode = "sse";
+    assert.match(await (await post('{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"t","arguments":{}}}')).text(), /-32005/);
+    mode = "accept";
+    received.length = 0;
+    await post(`{"jsonrpc":"2.0","id":"srv1","result":${nest(20000, "1")}}`);
+    assert.equal(received.length, 1, "the server must get an answer for its request");
+    const sent = JSON.parse(received[0]);
+    assert.equal(sent.id, "srv1");
+    assert.equal(sent.error.code, -32005);
+    const deepLines = err.split("\n").filter((l) => /dir=mcp->agent .*action=too_deep/.test(l));
+    assert.ok(deepLines.length >= 2, `expected stderr lines for the JSON and SSE frames:\n${err}`);
+  } finally {
+    await handle.close();
+  }
+});
+
+test("refusing a too-deep frame reads its ids without parsing the whole frame", () => {
+  const original = JSON.parse;
+  let bigParses = 0;
+  JSON.parse = (text, ...rest) => {
+    if (typeof text === "string" && text.length > 100_000) bigParses++;
+    return original(text, ...rest);
+  };
+  try {
+    const frame = `{"jsonrpc":"2.0","id":"big","method":"tools/call","params":{"name":"w","arguments":${nest(200_000, "1")}}}`;
+    const res = inspectFrame(frame, "agent->mcp", {});
+    assert.equal(res.action, "too_deep");
+    assert.equal(JSON.parse(res.repliesToClient[0]).id, "big");
+    assert.equal(res.tool, "w");
+    const batch = inspectFrame(`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"result":${nest(300, "1")}}]`, "mcp->agent", {});
+    // A batch response from the server: the agent gets an error for the response item (id 2);
+    // the server request item (id 1) is answered to the server.
+    assert.deepEqual(JSON.parse(batch.output).map((m) => m.id), [2]);
+    assert.equal(JSON.parse(batch.repliesToUpstream[0]).id, 1);
+  } finally {
+    JSON.parse = original;
+  }
+  assert.equal(bigParses, 0, "no JSON.parse over the whole oversized frame");
+});
+
+test("an invalid maxFrameDepth falls back to the default instead of disabling the check", () => {
+  for (const bad of [Number.NaN, "x", -1, 0, 1.5, null]) {
+    const res = inspectFrame(deepCall(11, 20000), "agent->mcp", { maxFrameDepth: bad });
+    assert.equal(res.action, "too_deep", String(bad));
+  }
+  assert.equal(inspectFrame(deepCall(12, 50), "agent->mcp", { maxFrameDepth: 20 }).action, "too_deep", "a lower valid limit applies");
+});
