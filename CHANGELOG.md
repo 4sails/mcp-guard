@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`mcp-guard setup` could change MCP configs without consent (`src/setup.mjs`):** at end of input the prompter returned an empty answer that the `[Y/n]` apply prompt took as "yes", so `mcp-guard setup </dev/null` and `printf '\nn\n' | mcp-guard setup` wrapped every detected config and printed "All set!". Now setup refuses to run when stdin is not a terminal (exit code 2, nothing written) unless `--yes` is passed; end of input at any prompt counts as No; and the closing message says "No changes were made" whenever nothing was written.
+
+### Added
+- **`mcp-guard setup --yes` (`-y`):** non-interactive setup that applies the wrap with safe defaults (no allowlisted domains, no starter policy) and `.bak` backups. `runSetupWizard()` accepts `assumeYes` and `interactive` options.
+
 ## [1.1.2] - 2026-12-30
 
 ### Fixed

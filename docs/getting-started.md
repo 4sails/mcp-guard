@@ -15,6 +15,16 @@ It will:
 2. Ask for your company email domain (so your own team's emails stay readable while external client PII is redacted) and optionally generate a starter `mcp-guard.json`.
 3. Show a secret-masked diff preview and ask confirmation before updating configs (creating `.bak` backups automatically).
 
+`setup` only changes files when you answer the final prompt with Enter or `y` in a terminal.
+Pressing Ctrl-D (end of input) at any prompt counts as **No**. When stdin is not a terminal
+(CI, a pipe, `</dev/null`) it refuses to run and exits with code 2 without touching anything.
+For scripted use, either pass `--yes` (apply the wrap with the safe defaults: no allowlisted
+domains, no policy file created) or use the `wrap --auto` commands below.
+
+```bash
+npx -y @4sails/mcp-guard setup --yes --global   # non-interactive, applies with .bak backups
+```
+
 ## 2. Non-Interactive One-Command Onboarding
 
 Prefer non-interactive commands?
