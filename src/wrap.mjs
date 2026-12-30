@@ -3,7 +3,20 @@
  * Cursor (.cursor/mcp.json), Claude Desktop (claude_desktop_config.json),
  * Claude Code (.mcp.json), and VS Code (.vscode/mcp.json).
  */
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fchownSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from "node:fs";
 import { redactText } from "./redact.mjs";
 
 const PKG_VERSION = JSON.parse(
@@ -259,11 +272,49 @@ function maskConfigSecretsForDiff(config, serversKey) {
   return { ...config, [serversKey]: maskedServers };
 }
 
-function writeFileAtomically(filePath, content) {
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+/**
+ * Creates `filePath` exclusively (`wx`, so an existing file or planted symlink is never
+ * followed) and writes `content` with the permission bits and, where the OS lets us, the
+ * owner of `meta` (an `fs.Stats`). `fchmod` runs after `open` because the open mode is
+ * filtered by the umask; a 0600 config must never come back 0644.
+ */
+function writeNewFileLike(filePath, content, meta) {
+  const perm = meta.mode & 0o7777;
+  const fd = openSync(filePath, "wx", perm & 0o777);
   try {
-    writeFileSync(tmpPath, content, "utf8");
-    renameSync(tmpPath, filePath);
+    if (process.platform !== "win32") {
+      fchmodSync(fd, perm);
+      const myUid = typeof process.getuid === "function" ? process.getuid() : -1;
+      const myGid = typeof process.getgid === "function" ? process.getgid() : -1;
+      if (meta.uid !== myUid || meta.gid !== myGid) {
+        try {
+          fchownSync(fd, meta.uid, meta.gid);
+        } catch {
+          // Only root may give a file away; a non-root user writing a file they can already
+          // write keeps their own ownership, which is the best that can be done.
+        }
+      }
+    }
+    writeSync(fd, content, null, "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Atomically replaces the file `filePath` points to. Symlinks are resolved first so the real
+ * file is updated and the link is left in place (dotfile managers keep configs this way);
+ * the temp file lives next to the real file so the rename never crosses a filesystem.
+ * Mode and owner are copied from the file being replaced.
+ */
+function writeFileAtomically(filePath, content) {
+  const targetPath = realpathSync(filePath);
+  const meta = statSync(targetPath);
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeNewFileLike(tmpPath, content, meta);
+    renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -272,6 +323,7 @@ function writeFileAtomically(filePath, content) {
     }
     throw err;
   }
+  return targetPath;
 }
 
 /**
@@ -312,8 +364,10 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
 
   let backupPath = null;
   if (apply && result.changed) {
+    // The backup holds exactly the bytes we parsed, with the original's mode and owner, so
+    // a 0600 config with API keys in `env` does not leave a world-readable copy behind.
     backupPath = chooseBackupPath(filePath);
-    copyFileSync(filePath, backupPath);
+    writeNewFileLike(backupPath, rawBefore, statSync(filePath));
     writeFileAtomically(filePath, formattedAfter);
   }
 

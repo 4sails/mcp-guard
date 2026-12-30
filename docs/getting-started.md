@@ -33,6 +33,11 @@ npx -y @4sails/mcp-guard wrap --auto --apply --allow-domain yourcompany.com
 npx -y @4sails/mcp-guard unwrap --auto --apply
 ```
 
+`wrap --apply` and `unwrap --apply` keep each config's permissions and owner (a `chmod 600`
+file stays `600`, and so does its `.bak`). If a config is a symlink (for example into a
+dotfiles repo), the file it points to is updated and the symlink is left in place; the `.bak`
+is written next to the path you passed.
+
 ## 3. Local Web Dashboard (`mcp-guard ui`)
 
 Inspect discovered MCP servers, dry-run `mcp-guard.json` policies, test redaction/prompt-injection rules live, and visualize JSONL audit logs in your browser (bound to `127.0.0.1` only, 100% offline):
