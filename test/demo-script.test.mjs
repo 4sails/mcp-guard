@@ -25,3 +25,23 @@ test("npm run demo shows inbound redaction and an outbound block through the rea
     assert.ok(!/sk_live_[0-9A-Za-z]{10,}/.test(line), line);
   }
 });
+
+test("the README's demo block is exactly what `npm run demo` prints", async () => {
+  const { readFileSync } = await import("node:fs");
+  const readme = readFileSync(resolve(ROOT, "README.md"), "utf8").replace(/\r\n/g, "\n");
+  const m = /```text\n\$ npm run demo\n([\s\S]*?)```/.exec(readme);
+  assert.ok(m, "README must contain a ```text block starting with `$ npm run demo`");
+  const r = spawnSync(process.execPath, [resolve(ROOT, "scripts/demo.mjs")], { cwd: ROOT, encoding: "utf8", timeout: 20000 });
+  assert.equal(r.status, 0, r.stderr);
+  // The demo prints no timings or paths; only line endings are normalised.
+  assert.equal(m[1], r.stdout.replace(/\r\n/g, "\n"));
+});
+
+test("the packaged `mcp-guard demo` subcommand runs and shows redaction (README, Docker and Homebrew use it)", () => {
+  const r = spawnSync(process.execPath, [resolve(ROOT, "bin/mcp-guard.mjs"), "demo"], { encoding: "utf8", timeout: 20000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Secrets & PII redacted: [1-9]/, "Homebrew's formula test greps this line");
+  assert.match(r.stdout, /\[REDACTED:STRIPE_SECRET_KEY\]/);
+  assert.match(r.stdout, /Prompt-injection alerts: [1-9]/);
+  assert.match(r.stdout, /ACL dropped facts: \S/);
+});

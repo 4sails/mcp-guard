@@ -1,10 +1,10 @@
 # `@4sails/mcp-guard`
 
-**Stop your AI agent from leaking or corrupting secrets through MCP tools: a zero-dependency local proxy that redacts keys before the model sees them and blocks tool calls that would send them out.**
+**Helps keep secrets out of your AI agent's context and out of its tool calls: a zero-dependency local proxy that redacts the keys it recognises before the model sees them, and blocks tool calls that would send them out.**
 
-It sits between your AI client (Claude Code, Cursor, Claude Desktop, VS Code, Windsurf) and each MCP server you already use. No account, no telemetry, no runtime dependencies; Node.js 20+ only.
+It sits between your AI client (Claude Code, Cursor, Claude Desktop, VS Code, Windsurf) and each MCP server you already use. No account, no telemetry, no runtime dependencies; Node.js 20+ on Linux, macOS and Windows (all three are in CI, with Node 20, 22 and 24 on Linux).
 
-- **Inbound (server → model):** API keys, tokens, private keys and (optionally) personal data in tool results are replaced with `[REDACTED:…]` before they enter the model's context.
+- **Inbound (server → model):** API keys, tokens and private keys in tool results are replaced with `[REDACTED:…]` before they enter the model's context. Personal data (emails, phone numbers, cards, SSNs, IBANs) is redacted too by default, except for known filesystem/git/code servers ([why](#what-redaction-changes)).
 - **Outbound (model → server):** a tool call whose arguments contain a secret is **blocked** with a clear error, never silently rewritten.
 - **Policy:** optional `mcp-guard.json` allow/deny rules for tools and arguments, checked before a call runs.
 - **Prompt-injection tripwire:** suspicious text in tool results is marked as untrusted (best effort, see [Limits](#limits)).
@@ -12,17 +12,22 @@ It sits between your AI client (Claude Code, Cursor, Claude Desktop, VS Code, Wi
 ## Quick start (about 60 seconds)
 
 ```bash
-npx -y @4sails/mcp-guard setup
+npx -y @4sails/mcp-guard@^1.2.0 setup
 ```
 
 `setup` finds your MCP client configs, shows exactly what it will change (secrets in the preview are masked), and asks before writing anything. It keeps a `.bak` of every file and needs a terminal (use `--yes` in scripts). Then restart your MCP client.
 
 ```bash
-npx -y @4sails/mcp-guard doctor                  # what is protected, what is not
-npx -y @4sails/mcp-guard unwrap --auto --apply   # undo everything
+npx -y @4sails/mcp-guard@^1.2.0 doctor                  # what is protected, what is not
+npx -y @4sails/mcp-guard@^1.2.0 unwrap --auto --apply   # undo the wrapping
 ```
 
-Prefer to review first? `npx -y @4sails/mcp-guard wrap --auto --dry-run` prints the diff and changes nothing.
+Prefer to review first? `npx -y @4sails/mcp-guard@^1.2.0 wrap --auto --dry-run` prints the diff and changes nothing.
+
+**Undoing completely.** `unwrap` restores each config but leaves behind what mcp-guard created:
+- the `.bak` files next to each config: they hold the original file, including any API keys written in plain text in `env`, so delete them once you are happy (`ls ~/.cursor/*.bak` and similar for each client);
+- a `mcp-guard.json` policy, if `setup` created one in your project;
+- a global install, if you made one: `npm uninstall -g @4sails/mcp-guard`.
 
 ## See it work
 
@@ -44,7 +49,7 @@ mcp-guard demo: agent <-> mcp-guard proxy <-> fake filesystem MCP server (synthe
    server wrote: notes.md
 ```
 
-Without cloning, `npx -y @4sails/mcp-guard demo` scans a sample agency payload (secrets, PII, access control and prompt injection) in one shot.
+Without cloning, `npx -y @4sails/mcp-guard@^1.2.0 demo` scans a sample agency payload (secrets, PII, access control and prompt injection) in one shot.
 
 ## What redaction changes
 
@@ -59,21 +64,23 @@ Redaction **rewrites what the model sees**, not what is on the server. That matt
 
 Other open-source tools work on the same problem from different angles. The table states only what each project's own documentation says (checked 2026-12-30); "not documented" means the linked page does not say, not that the feature is missing.
 
-| | mcp-guard | [Docker MCP Gateway](https://docs.docker.com/ai/mcp-gateway/) | [`mcp-gateway` (Lasso Security)](https://pypi.org/project/mcp-gateway/) | [Snyk Agent Scan](https://github.com/invariantlabs-ai/mcp-scan) (formerly mcp-scan) |
+| | mcp-guard | [Docker MCP Gateway](https://docs.docker.com/ai/mcp-gateway/) | [`mcp-gateway` (Lasso Security)](https://pypi.org/project/mcp-gateway/) | [Snyk Agent Scan](https://github.com/snyk/agent-scan) (formerly mcp-scan) |
 | --- | --- | --- | --- | --- |
-| What it is | Local proxy wrapped around each MCP server (stdio or HTTP) | "Centralized proxy" that runs MCP servers in Docker containers | Python proxy that routes to MCP servers through its own tools | Scanner for agent configs and MCP tool descriptions (not a proxy) |
-| Secrets in traffic | Redacted inbound, outbound calls blocked | [`--block-secrets`](https://docs.docker.com/reference/cli/docker/mcp/gateway/gateway_run) option, on by default | Masked by its `basic` plugin | Not its job: it scans for prompt injection and tool poisoning in descriptions |
-| Personal data | Regex rules (email, phone, card, SSN, IBAN); on by default inbound, off by default for file/code servers | Not documented | Via its `presidio` plugin (extra install) | Not documented |
-| Tool / argument policy | `mcp-guard.json` allow, deny and argument rules | Access control and call logging | `--scan` blocks risky servers by reputation | Reports risks |
-| Needs | Node.js 20+; no account; no runtime dependencies | Docker Desktop with MCP Toolkit, or the `docker mcp` CLI plugin | Python 3.10+; its `lasso` plugin needs a Lasso API key | `uvx` and a `SNYK_TOKEN`; sends tool descriptions to the Agent Scan API |
+| What it is | Local proxy wrapped around each MCP server you already have (stdio or HTTP) | "Centralized proxy" that runs MCP servers in Docker containers | Python proxy that routes to MCP servers through its own tools | Scanner for MCP servers and agent skills, run on demand or in the background; not a proxy |
+| Secrets in traffic | Redacted in results; tool calls carrying them blocked | [`--block-secrets`](https://docs.docker.com/reference/cli/docker/mcp/gateway/gateway_run), on by default | Masked by its `basic` plugin (or the `lasso` plugin) | Not a runtime filter. Flags secrets in agent skills at scan time ("secret detection", "credential handling"), and redacts secrets in configs before sending them for analysis |
+| Personal data | Regex rules (email, phone, card, SSN, IBAN): on by default in results; `wrap`/`setup` default it off for known file/git/code servers unless your policy says otherwise; outbound only with `--redact-outbound-pii` | Not documented | Its `presidio` plugin (extra install), or the `lasso` plugin | Flags "private data" exposure as a risk |
+| Tool poisoning / injection | Best-effort tripwire on results ([Limits](#limits)) | Not documented | Its `--scan` checks tool descriptions for "hidden instructions, sensitive file patterns, and malicious actions"; the `lasso` plugin adds prompt-injection checks and custom policies | Scans tool descriptions for prompt injection, untrusted content and destructive capabilities |
+| Tool / argument control | `mcp-guard.json` allow, deny and argument rules | `--tools` allow-list, `--interceptor` hooks, `--block-network`, `--verify-signatures` for server images, per-server `--cpus` / `--memory` | `--scan` blocks risky servers by reputation | Reports risks; does not block calls |
+| Authentication | None: `http-proxy` passes OAuth through and checks `Host`/`Origin`, but does not authenticate clients | Localhost auth token (`MCP_GATEWAY_AUTH_TOKEN`) for its network transports | Not documented | n/a (not a server) |
+| Needs | Node.js 20+; no account | Docker Desktop with MCP Toolkit, or the `docker mcp` CLI plugin | Python 3.10+; the `lasso` plugin needs a `LASSO_API_KEY` | `uvx` or its standalone binary, and a `SNYK_TOKEN`; sends tool descriptions to the Agent Scan API |
 
-They combine: a scanner checks what you install, a gateway or mcp-guard checks what flows at run time. If you already run your MCP servers through Docker, its gateway may be the simpler choice; mcp-guard is for wrapping the servers you already have, in place, with nothing else installed.
+They combine: a scanner checks what you install, a gateway or mcp-guard checks what flows at run time. If you already run your MCP servers through Docker, its gateway covers more of the isolation story; mcp-guard is for wrapping the servers you already have, in place, with nothing else installed.
 
 ## Limits
 
 mcp-guard is a deterministic filter at the MCP boundary, not a sandbox. Be clear about what it does not do:
 
-- **Pattern-based detection.** It finds the secret formats its 27 rules know ([listed below](#1-deterministic-secret--pii-redaction-srcredactmjs)) plus high-entropy values next to words like `token` or `password`. It misses obfuscated secrets (base64, split across fields), keys glued to other characters (`read_sk-proj-…`) and lower-cased AWS keys; such calls are forwarded unchanged.
+- **Pattern-based detection.** It finds what its 27 secret rules know ([listed below](#1-deterministic-secret--pii-redaction-srcredactmjs); one of them catches high-entropy values next to words like `token` or `password`). It misses obfuscated secrets (base64, split across fields), keys glued to other characters (`read_sk-proj-…`) and lower-cased AWS keys; such calls are forwarded unchanged.
 - **The prompt-injection tripwire is best effort:** 20 of 26 labelled attacks caught (76.9%) in our benchmark; paraphrased, base64 and non-English attacks get through. Markers help steer the model; they do not stop a determined injection.
 - **Only MCP traffic.** Built-in shell, file and browser tools of your agent bypass MCP and therefore mcp-guard. Pair it with client-side tool approvals and OS sandboxing.
 - **No authentication.** `http-proxy` passes OAuth through unchanged (401 challenges, `WWW-Authenticate`, `/.well-known` discovery); it does not authenticate clients. It refuses foreign `Host`/`Origin` headers but is meant for `127.0.0.1` or behind an authenticating reverse proxy.
@@ -177,7 +184,7 @@ claude mcp add guarded-github -- \
 
 ### Measured benchmarks (reproducible in CI)
 
-Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) against **350 public Apache Kafka JIRA issues & `dev@kafka.apache.org` emails** (`530.7 KB`, Apache License 2.0), 8 engineering edge-case probes, 24 planted synthetic secrets, and 26 labelled prompt-injection attacks:
+Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) against **350 public Apache Kafka JIRA issues & `dev@kafka.apache.org` emails** (`530.7 KB`, Apache License 2.0), 8 engineering edge-case probes, 27 planted synthetic secrets (one per secret rule), and 26 labelled prompt-injection attacks:
 
 | Metric | Measured Result | Scope / Notes |
 | --- | --- | --- |
@@ -185,7 +192,7 @@ Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) aga
 | **Phone / IPv4 / version corruption (`redactPii: true`)** | **0 / 350 (0.0%)** | Zero IPv4s, Kafka versions, or build IDs mangled |
 | **Injection tripwire false positives (Kafka corpus)** | **0 / 350 (0.0%)** | Measured at default `medium` threshold |
 | **Benign engineering probes blocked (`--block-injections`)** | **0 / 8 (0.0%)** | Includes `"Ignore previous instructions about the deadline"` and `"Use the <system> tag in the XML config"` |
-| **Planted synthetic secret catch rate** | **24 / 24 (100.0%)** | All 24 supported secret formats planted inside real Kafka tickets |
+| **Planted synthetic secret catch rate** | **27 / 27 (100.0%)** | One synthetic secret per secret rule, planted inside real Kafka tickets (a test keeps the set in step with the rules) |
 | **Labelled prompt-injection tripwire catch rate** | **20 / 26 (76.9%)** | **23.1% miss rate:** catches structured, reworded, AI-reader, delimiter, and obfuscated attacks; intentionally misses subtle paraphrased, base64, and non-English social engineering (regex tripwires are not a semantic classifier) |
 | **Proxy frame inspection latency (`inspectFrame`)** | **0.05 ms p50 · 0.14 ms p95 · 0.29 ms p99** | Full JSON parse + secret scan + injection scan + serialize across 350 Kafka JSON-RPC frames (`15.0 MB/s` on Apple Silicon; CI enforces `< 2 ms` p50 / `< 15 ms` p99 on shared runners) |
 

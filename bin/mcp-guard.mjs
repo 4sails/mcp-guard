@@ -82,7 +82,7 @@ const VALUE_FLAGS = new Set([
 function printHelp() {
   console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
-Quick Start (30 seconds):
+Quick Start (about a minute):
   mcp-guard setup [--local | --global] [--yes] [--keep-pii]
       Interactive 3-step onboarding wizard (detects MCP configs, configures email domain & policy, wraps safely).
       Needs a terminal; --yes applies the defaults without prompts (no domains, no policy file).
@@ -101,7 +101,7 @@ Quick Start (30 seconds):
       creates a .bak backup automatically; run "mcp-guard unwrap --auto --apply" to undo).
 
   mcp-guard demo
-      Run a 5-second built-in agency demo (secrets, PII, ACL isolation, prompt injection).
+      Run the built-in agency demo on a sample payload (secrets, PII, ACL isolation, prompt injection).
 
   mcp-guard init [mcp-guard.json] [--preset default|github|jira|slack|strict] [--force]
       Create a starter mcp-guard.json policy (with editor autocomplete via mcp-guard.schema.json).
