@@ -162,6 +162,9 @@ test("E2E proxy --audit-log writes correlated JSONL without raw secrets and mcp-
       [
         "proxy",
         "--block-injections",
+        // This test covers audit entries for *redacted* outbound calls, i.e. the opt-in rewrite
+        // mode; blocked outbound secrets are covered in test/outbound-secrets.test.mjs.
+        "--rewrite-outbound-secrets",
         "--audit-log",
         logFile,
         "--",

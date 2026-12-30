@@ -514,14 +514,23 @@ export async function startHttpProxy(options = {}) {
 
         recordAudit("agent->mcp", inbound, inbound.method, inbound.tool, latencyMs);
 
-        if (inbound.findings.length > 0 || inbound.policyRules.length > 0 || inbound.unparseable) {
+        if (
+          inbound.findings.length > 0 ||
+          inbound.policyRules.length > 0 ||
+          inbound.unparseable ||
+          inbound.action === "secret_blocked"
+        ) {
           logStderr(
             `dir=agent->mcp method=${sanitizeLogToken(inbound.method)} tool=${sanitizeLogToken(inbound.tool)} action=${inbound.action} scrubbed=${inbound.findings.length}`
           );
         }
 
         // Pre-execution policy block (single request or all-denied batch): reply directly without touching upstream
-        if (inbound.action === "policy_denied" || (inbound.output === null && inbound.repliesToClient.length > 0)) {
+        if (
+          inbound.action === "policy_denied" ||
+          inbound.action === "secret_blocked" ||
+          (inbound.output === null && inbound.repliesToClient.length > 0)
+        ) {
           if (inbound.repliesToClient.length > 0) {
             const payload = inbound.isBatch
               ? `[${inbound.repliesToClient.join(",")}]`
@@ -538,7 +547,7 @@ export async function startHttpProxy(options = {}) {
         if (sessionCtx.pendingCalls) {
           if (inbound.isBatch && Array.isArray(inbound.batchItems)) {
             for (const item of inbound.batchItems) {
-              if (item.action !== "policy_denied") {
+              if (item.action !== "policy_denied" && item.action !== "secret_blocked") {
                 sessionCtx.pendingCalls.remember(item.id, item.method, item.tool);
               }
             }

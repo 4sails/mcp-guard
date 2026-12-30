@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Outbound tool calls carrying secrets are now blocked instead of silently rewritten (`src/proxy.mjs`, `src/http-proxy.mjs`):** before, `write_file {content: "OPENAI_API_KEY=sk-proj-…"}` through a filesystem server "succeeded" but the file on disk got `[REDACTED:OPENAI_API_KEY]`. Now an outbound `tools/call` whose arguments contain a detected secret, or an mcp-guard `[REDACTED:…]` placeholder the agent copied from a redacted result, is answered with JSON-RPC error `-32004` naming the rules and JSON paths (never the secret) and is not sent upstream. `tools.allowSecretFields` still exempts fields. The old behaviour is opt-in with `--rewrite-outbound-secrets` or the policy key `redaction.rewriteOutboundSecrets: true`. Inbound redaction is unchanged; other outbound messages and opt-in outbound PII are still redacted in place.
+- **`wrap` gives filesystem/git/code servers `--no-pii` by default (`src/wrap.mjs`):** `@modelcontextprotocol/server-filesystem`, `@modelcontextprotocol/server-git`, `mcp-server-git` / `mcp_server_git`, `mcp-server-filesystem`, `desktop-commander` and `@cyanheads/git-mcp-server` no longer get PII placeholders in file contents (secrets are still redacted). Applies only when no PII flag was chosen; `--keep-pii` turns it off. README has a new "What redaction changes" note.
+
+### Added
+- **`--rewrite-outbound-secrets`** (`proxy`, `http-proxy`, `wrap`), **`--keep-pii`** (`wrap`), policy key **`redaction.rewriteOutboundSecrets`**, `inspectFrame` action `secret_blocked` (audited as `blocked`), and `wrapMcpConfig()` option `codeServerNoPii` / result `noPiiDefaulted`.
+
 ## [1.1.2] - 2026-12-30
 
 ### Fixed

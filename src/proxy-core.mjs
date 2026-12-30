@@ -24,7 +24,8 @@ export function mapAuditAction(res) {
   if (
     res.action === "replace" ||
     res.action === "drop_and_reply" ||
-    res.action === "policy_denied"
+    res.action === "policy_denied" ||
+    res.action === "secret_blocked"
   ) {
     return "blocked";
   }
@@ -65,8 +66,11 @@ export function resolveInspectOptions(options = {}, overrides = {}) {
     options.taintUntrusted ?? policy?.injection?.taintUntrusted ?? true;
   const injectionThreshold =
     options.injectionThreshold ?? policy?.injection?.threshold ?? "medium";
+  const rewriteOutboundSecrets =
+    options.rewriteOutboundSecrets ?? policy?.redaction?.rewriteOutboundSecrets ?? false;
 
   return {
+    rewriteOutboundSecrets,
     redactPii,
     redactOutboundPii,
     pseudonymizePii,

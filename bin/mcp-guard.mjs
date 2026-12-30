@@ -103,7 +103,7 @@ Runtime & CI Commands:
                  [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
                  [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
                  [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                 [--block-injections] [--no-taint]
+                 [--rewrite-outbound-secrets] [--keep-pii] [--block-injections] [--no-taint]
       Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
 
   mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2]
@@ -112,14 +112,16 @@ Runtime & CI Commands:
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
                   [--block-min-rules <n>] [--injection-threshold <low|medium|high|critical>] [--no-pii]
                   [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                  [--rewrite-outbound-secrets]
                   [--allow-domain agency.dev] [--audit-log <path.jsonl>] -- <upstream-mcp-command> [args...]
-      Wrap any stdio MCP server directly on stdin/stdout.
+      Wrap any stdio MCP server directly on stdin/stdout. Tool calls whose arguments contain a secret
+      are blocked with an error (never silently rewritten) unless --rewrite-outbound-secrets is set.
 
   mcp-guard http-proxy --upstream <https://...> [--port 8787] [--host 127.0.0.1]
                        [--policy <mcp-guard.json>] [--audit-log <path.jsonl>] [--allow-domain agency.dev]
                        [--taint-untrusted | --no-taint] [--block-injections] [--block-min-rules <n>]
                        [--injection-threshold <low|medium|high|critical>] [--no-pii] [--pseudonymize-pii]
-                       [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                       [--rehydrate-outbound-pii] [--redact-outbound-pii] [--rewrite-outbound-secrets]
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
 
   mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
@@ -209,6 +211,7 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
     ]),
   },
   "http-proxy": {
@@ -230,6 +233,7 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
     ]),
   },
   wrap: {
@@ -246,6 +250,8 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
+      "--keep-pii",
     ]),
   },
   unwrap: {
@@ -745,10 +751,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
     ]) {
       if (wrapArgs.includes(boolFlag)) proxyFlags.push(boolFlag);
     }
     transformOpts.proxyFlags = proxyFlags;
+    transformOpts.codeServerNoPii = !wrapArgs.includes("--keep-pii");
 
     if (wrapArgs.includes("--local")) {
       transformOpts.wrapperCommand = "node";
@@ -774,6 +782,13 @@ if (cmd === "wrap" || cmd === "unwrap") {
         console.log(
           `Summary: wrapped=${res.wrapped.length} already_wrapped=${res.alreadyWrapped.length} skipped=${res.skipped.length}`
         );
+        if (res.noPiiDefaulted && res.noPiiDefaulted.length > 0) {
+          console.log(
+            `Note: ${res.noPiiDefaulted.join(", ")} look like filesystem/git/code servers, so they get --no-pii: ` +
+              "PII placeholders in file contents would be written back into your files. Secrets are still " +
+              "redacted, and secret-carrying writes are blocked. Use --keep-pii to keep PII redaction on them."
+          );
+        }
       } else {
         console.log(
           `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
@@ -934,6 +949,7 @@ function parseProxyFlags(flags) {
     allowEmailDomains: allowDomains ?? undefined,
     redactPii: flags.includes("--no-pii") ? false : undefined,
     redactOutboundPii: flags.includes("--redact-outbound-pii") ? true : undefined,
+    rewriteOutboundSecrets: flags.includes("--rewrite-outbound-secrets") ? true : undefined,
     pseudonymizePii: flags.includes("--pseudonymize-pii") ? true : undefined,
     rehydrateOutboundPii: flags.includes("--rehydrate-outbound-pii") ? true : undefined,
     blockInjections: flags.includes("--block-injections") ? true : undefined,

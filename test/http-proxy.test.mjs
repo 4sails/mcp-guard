@@ -205,6 +205,9 @@ test("HTTP/SSE proxy enforces bidirectional redaction, policy ACLs, SSE taint/bl
     taintUntrusted: true,
     blockInjections: false,
     maxFrameBytes: 8192,
+    // Exercises the opt-in rewrite mode (outbound secret scrubbed and forwarded); the default
+    // blocking mode is covered in test/outbound-secrets.test.mjs.
+    rewriteOutboundSecrets: true,
   });
 
   try {

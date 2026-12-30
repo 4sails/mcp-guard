@@ -26,6 +26,54 @@ function findServersKey(config) {
   throw new Error('Invalid MCP config: expected a top-level "mcpServers" or "servers" object.');
 }
 
+// Servers whose tools read and write files or repositories. PII redaction on their results
+// puts placeholders such as [REDACTED:EMAIL_ADDRESS] into file contents the agent then edits
+// and writes back, so `wrap` gives them `--no-pii` by default (secrets stay redacted, and
+// writes carrying secrets or placeholders are blocked by the proxy).
+const CODE_SERVER_PACKAGES = [
+  "@modelcontextprotocol/server-filesystem",
+  "@modelcontextprotocol/server-git",
+  "mcp-server-git",
+  "mcp_server_git",
+  "mcp-server-filesystem",
+  "@wonderwhy-er/desktop-commander",
+  "desktop-commander",
+  "@cyanheads/git-mcp-server",
+];
+const PII_CHOICE_FLAGS = new Set([
+  "--no-pii",
+  "--pseudonymize-pii",
+  "--rehydrate-outbound-pii",
+  "--redact-outbound-pii",
+]);
+
+function packageNameOf(token) {
+  let t = String(token).trim().toLowerCase();
+  // Python `pkg==1.2` / `pkg>=1.2`, npm `pkg@1.2` (but keep the leading @ of a scope).
+  t = t.replace(/[=<>~!]=?.*$/, "");
+  const at = t.indexOf("@", 1);
+  if (at !== -1) t = t.slice(0, at);
+  return t;
+}
+
+/**
+ * True when a stdio server entry runs a known filesystem/git/code server (by package or module
+ * name anywhere in `command` / `args`, ignoring versions and paths).
+ */
+export function isCodeServer(entry) {
+  if (!entry || typeof entry !== "object" || typeof entry.command !== "string") return false;
+  const tokens = [entry.command, ...(Array.isArray(entry.args) ? entry.args : [])];
+  for (const raw of tokens) {
+    if (typeof raw !== "string" || raw.startsWith("-")) continue;
+    const name = packageNameOf(raw);
+    const base = name.split(/[\\/]/).pop();
+    for (const pkg of CODE_SERVER_PACKAGES) {
+      if (name === pkg || base === pkg || (pkg.includes("/") && name.endsWith(pkg))) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Detects whether a stdio server entry is already wrapped by `mcp-guard proxy`.
  */
@@ -69,9 +117,12 @@ export function wrapMcpConfig(config, options = {}) {
     wrapperArgs = DEFAULT_WRAPPER_ARGS,
     proxyFlags = [],
     servers = null,
+    codeServerNoPii = true,
   } = options;
 
   const serversKey = findServersKey(config);
+  const piiChosen = proxyFlags.some((f) => PII_CHOICE_FLAGS.has(f));
+  const noPiiDefaulted = [];
   const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
 
   const wrapped = [];
@@ -96,10 +147,15 @@ export function wrapMcpConfig(config, options = {}) {
     }
 
     const origArgs = Array.isArray(entry.args) ? entry.args : [];
+    const entryFlags = [...proxyFlags];
+    if (codeServerNoPii && !piiChosen && isCodeServer(entry)) {
+      entryFlags.push("--no-pii");
+      noPiiDefaulted.push(name);
+    }
     nextServers[name] = {
       ...entry,
       command: wrapperCommand,
-      args: [...wrapperArgs, "proxy", ...proxyFlags, "--", entry.command, ...origArgs],
+      args: [...wrapperArgs, "proxy", ...entryFlags, "--", entry.command, ...origArgs],
     };
     wrapped.push(name);
   }
@@ -113,6 +169,7 @@ export function wrapMcpConfig(config, options = {}) {
     wrapped,
     alreadyWrapped,
     skipped,
+    noPiiDefaulted,
     changed: wrapped.length > 0,
   };
 }

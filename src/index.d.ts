@@ -191,6 +191,11 @@ export interface PolicyToolsConfig {
 export interface PolicyRedactionConfig {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -202,6 +207,11 @@ export interface PolicyRedactionConfig {
 export interface RawPolicyRedactionConfig {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -251,6 +261,11 @@ export interface PolicyDecision {
 export interface InspectFrameOptions {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   pseudonymizer?: PiiPseudonymizer | null;
   rehydrateOutboundPii?: boolean | string[];
@@ -266,7 +281,15 @@ export interface InspectFrameOptions {
 }
 
 export interface InspectFrameResult {
-  action: "ignore" | "forward" | "replace" | "drop" | "drop_and_reply" | "tainted" | "policy_denied";
+  action:
+    | "ignore"
+    | "forward"
+    | "replace"
+    | "drop"
+    | "drop_and_reply"
+    | "tainted"
+    | "policy_denied"
+    | "secret_blocked";
   output: string | null;
   repliesToUpstream: string[];
   repliesToClient: string[];
@@ -379,6 +402,11 @@ export interface WrapConfigOptions {
   wrapperArgs?: string[];
   proxyFlags?: string[];
   servers?: string[] | null;
+  /**
+   * Add `--no-pii` to known filesystem/git/code servers when `proxyFlags` makes no PII choice
+   * (CLI `--keep-pii` turns this off). Default `true`.
+   */
+  codeServerNoPii?: boolean;
 }
 
 export interface UnwrapConfigOptions {
@@ -396,6 +424,8 @@ export interface WrapConfigResult {
   wrapped: string[];
   alreadyWrapped: string[];
   skipped: WrapSkippedServer[];
+  /** Servers that got `--no-pii` because they look like filesystem/git/code servers. */
+  noPiiDefaulted: string[];
   changed: boolean;
 }
 

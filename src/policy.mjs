@@ -94,6 +94,7 @@ const ALLOWED_TOOLS_KEYS = new Set(["allow", "deny", "argConstraints", "allowSec
 const ALLOWED_REDACTION_KEYS = new Set([
   "redactPii",
   "redactOutboundPii",
+  "rewriteOutboundSecrets",
   "pseudonymizePii",
   "rehydrateOutboundPii",
   "allowEmailDomains",
@@ -254,6 +255,12 @@ export function validatePolicy(raw) {
         throw new Error('Invalid policy: "redaction.redactOutboundPii" must be a boolean.');
       }
       normalized.redaction.redactOutboundPii = raw.redaction.redactOutboundPii;
+    }
+    if (raw.redaction.rewriteOutboundSecrets !== undefined) {
+      if (typeof raw.redaction.rewriteOutboundSecrets !== "boolean") {
+        throw new Error('Invalid policy: "redaction.rewriteOutboundSecrets" must be a boolean.');
+      }
+      normalized.redaction.rewriteOutboundSecrets = raw.redaction.rewriteOutboundSecrets;
     }
     if (raw.redaction.pseudonymizePii !== undefined) {
       if (typeof raw.redaction.pseudonymizePii !== "boolean") {

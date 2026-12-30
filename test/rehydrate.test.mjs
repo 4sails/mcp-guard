@@ -94,6 +94,9 @@ test("rehydrateOutboundPii policy supports boolean and per-tool glob allowlists 
       pseudonymizePii: true,
       pseudonymizer: pseudo,
       rehydrateOutboundPii: ["jira_*"],
+      // Secrets in tool calls are blocked by default; this checks the opt-in rewrite mode keeps
+      // them one-way while PII tokens are re-hydrated (test/outbound-secrets.test.mjs covers blocking).
+      rewriteOutboundSecrets: true,
     }
   );
   const allowedMsg = JSON.parse(allowedTool.output);
@@ -215,29 +218,34 @@ test("H1: redactOutboundPii still scrubs newly introduced raw PII even when an e
   const pseudo = createPiiPseudonymizer();
   pseudo.pseudonymize("EMAIL_ADDRESS", "maria@client.com");
 
-  const frame = inspectFrame(
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: 10,
-      method: "tools/call",
-      params: {
-        name: "jira_add_comment",
-        arguments: {
-          assignee: "[EMAIL_1]",
-          leakSsn: "123-45-6789",
-          leakEmail: "new-leak@other.org",
-          leakKey: SYNTHETIC_AWS,
-        },
+  const raw = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 10,
+    method: "tools/call",
+    params: {
+      name: "jira_add_comment",
+      arguments: {
+        assignee: "[EMAIL_1]",
+        leakSsn: "123-45-6789",
+        leakEmail: "new-leak@other.org",
+        leakKey: SYNTHETIC_AWS,
       },
-    }),
-    "agent->mcp",
-    {
-      redactOutboundPii: true,
-      pseudonymizePii: true,
-      pseudonymizer: pseudo,
-      rehydrateOutboundPii: true,
-    }
-  );
+    },
+  });
+  const opts = {
+    redactOutboundPii: true,
+    pseudonymizePii: true,
+    pseudonymizer: pseudo,
+    rehydrateOutboundPii: true,
+  };
+
+  // Default: the AWS key makes the whole call blocked, so nothing (raw or re-hydrated) is sent.
+  const blocked = inspectFrame(raw, "agent->mcp", opts);
+  assert.equal(blocked.action, "secret_blocked");
+  assert.equal(blocked.output, null);
+
+  // Opt-in rewrite mode: PII rules and secrets are scrubbed around the re-hydrated token.
+  const frame = inspectFrame(raw, "agent->mcp", { ...opts, rewriteOutboundSecrets: true });
 
   assert.equal(frame.action, "forward");
   const msg = JSON.parse(frame.output);

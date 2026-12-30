@@ -5,8 +5,26 @@
 - **Works in 30 seconds — zero config required:** run `npx -y @4sails/mcp-guard doctor` and `wrap --auto` to protect your existing MCP servers automatically (with `.bak` backups and one-command undo).
 - **Zero npm dependencies:** pure Node.js 20+ ESM built-ins; runs locally with `< 0.1 ms` median frame overhead.
 - **Safe by default:**
-  - **Outbound (`AI → MCP`):** always scrubs API keys & secrets before tool calls reach Jira, Slack, or GitHub, while keeping legitimate query args (like `assignee: "maria@client.com"`) working.
+  - **Outbound (`AI → MCP`):** a tool call whose arguments contain an API key or other secret is **blocked** before it reaches Jira, Slack, GitHub or your filesystem, and the agent gets a clear error naming the rule (the secret is never echoed). Legitimate args like `assignee: "maria@client.com"` pass unchanged.
   - **Inbound (`MCP → AI`):** scrubs secrets and external PII before tool responses enter your LLM context window (respecting `--allow-domain`), and wraps suspicious prompt-injection text in `[MCP_GUARD_UNTRUSTED_DATA ...]` markers without breaking legitimate tickets.
+
+> **What redaction changes (read this before wrapping filesystem, git or code servers).**
+> Inbound redaction *rewrites what the model sees*: a secret in a tool result becomes
+> `[REDACTED:OPENAI_API_KEY]`, and with PII redaction on, an email becomes
+> `[REDACTED:EMAIL_ADDRESS]`. Nothing on the server side changes. But if the agent then edits
+> that content and writes it back, the placeholder would land in your file. So by default:
+> - outbound `tools/call` requests that contain a secret **or** an mcp-guard placeholder are
+>   **blocked** (JSON-RPC error `-32004`, "the call was not sent, so nothing was changed"),
+>   never silently rewritten. A rewritten `write_file` would "succeed" and corrupt the file.
+>   Opt back into rewriting with `--rewrite-outbound-secrets` (or
+>   `"redaction": { "rewriteOutboundSecrets": true }`), or let one field through with
+>   `tools.allowSecretFields`;
+> - `wrap` gives known filesystem/git/code servers (`@modelcontextprotocol/server-filesystem`,
+>   `mcp-server-git`, `desktop-commander`, ...) `--no-pii`, so file contents are not filled with
+>   PII placeholders. Secrets are still redacted on the way in. Use `--keep-pii` to keep PII
+>   redaction on them;
+> - other outbound messages (responses to server requests, unparseable frames) and opt-in
+>   outbound PII (`--redact-outbound-pii`) are still redacted in place.
 - **Stdio & Streamable HTTP/SSE:** protects local stdio MCP servers (`proxy`), remote HTTP/SSE servers (`http-proxy`), and CI exports (`scan`).
 
 Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech/open-source/mcp-guard](https://4sails.tech/open-source/mcp-guard).
@@ -19,7 +37,7 @@ Built by [4sails](https://4sails.tech) — architecture overview at [4sails.tech
 ┌──────────────────────────────┐            ┌────────────────────────────────────┐            ┌────────────────────────────┐
 │  AI Client                   │            │  @4sails/mcp-guard (0 deps, <1ms)  │            │  MCP Servers               │
 │  Cursor / Claude Code /      │  outbound  │  1. Enforce mcp-guard.json policy  │  sanitized │  GitHub / Jira / Slack /   │
-│  Claude Desktop / VS Code /  │ ─────────► │  2. Scrub outbound secrets         │ ─────────► │  Linear / Filesystem /     │
+│  Claude Desktop / VS Code /  │ ─────────► │  2. Block outbound secrets         │ ─────────► │  Linear / Filesystem /     │
 │  Windsurf                    │            │  3. Re-hydrate allowed PII tokens  │            │  Remote HTTP/SSE Gateways  │
 │                              │  inbound   │  4. Scrub/pseudonymize inbound PII │  raw tools │                            │
 │                              │ ◄───────── │  5. Taint/block prompt injections  │ ◄───────── │                            │
@@ -189,7 +207,7 @@ Run `npm run benchmark` (and enforced on every PR by `test/corpus.test.mjs`) aga
 
 ### 4. Bidirectional Stdio + Streamable HTTP/SSE Proxy & Audit Log (`src/proxy.mjs`, `src/http-proxy.mjs`, `src/audit.mjs`)
 - **Stdio proxy (`mcp-guard proxy`):** Supports both **NDJSON** and **`Content-Length`** framing (recalculating UTF-8 byte lengths after redaction) with a bounded `16 MiB` default `maxFrameBytes` DoS cap plus JSON-RPC batch arrays.
-- **Streamable HTTP / SSE proxy (`mcp-guard http-proxy`):** Built with zero-dep `node:http` and `fetch`, binding to `127.0.0.1` by default — protects remote Streamable HTTP & legacy SSE MCP servers (GitHub, Linear, Atlassian, Stripe) using the exact same `mcp-guard.json` policy engine, outbound/inbound redaction, SSE event taint/blocking, and `--audit-log` core.
+- **Streamable HTTP / SSE proxy (`mcp-guard http-proxy`):** Built with zero-dep `node:http` and `fetch`, binding to `127.0.0.1` by default — protects remote Streamable HTTP & legacy SSE MCP servers (GitHub, Linear, Atlassian, Stripe) using the exact same `mcp-guard.json` policy engine, outbound secret blocking, inbound redaction, SSE event taint/blocking, and `--audit-log` core.
 - Never fails open on unparseable frames; drains streams cleanly on exit; handles `ENOENT`, `EPIPE`, `SIGINT`, and `SIGTERM`.
 - Pass `--audit-log <path.jsonl>` to record append-only structured events (`{ ts, dir, method, tool, action, rules, secretHashes, latencyMs }`) with one-way SHA-256 secret fingerprints (never raw secrets) and `tools/call` request→response tool correlation, then inspect them with `mcp-guard audit <path.jsonl>`.
 
@@ -283,7 +301,7 @@ npm run check && npm test && npm run benchmark
 
 `mcp-guard` protects the **MCP tool boundary** (stdio and Streamable HTTP/SSE traffic between your AI client and MCP servers):
 
-- **What it enforces deterministically:** pre-execution tool/argument policy blocks (`mcp-guard.json`), outbound secret redaction, inbound secret/PII redaction or session pseudonymization, fail-closed citation-scope ACLs, bounded frame sizes, and secret-free JSONL audit logging.
+- **What it enforces deterministically:** pre-execution tool/argument policy blocks (`mcp-guard.json`), outbound secret blocking (opt-in rewriting), inbound secret/PII redaction or session pseudonymization, fail-closed citation-scope ACLs, bounded frame sizes, and secret-free JSONL audit logging.
 - **What it treats as best-effort early warning:** regex/Unicode prompt-injection detection (`20/26` on our benchmark, `23.1%` documented miss rate). Taint markers (`[MCP_GUARD_UNTRUSTED_DATA ...]`) help steer the model but are not a cryptographic sandbox against every LLM override.
 - **Out of scope:** direct local shell, file-system, or browser tools built into your coding agent (Claude Code, Cursor) that bypass MCP entirely. Pair `mcp-guard` with least-privilege OAuth scopes, OS sandboxing, and client-side tool approvals.
 

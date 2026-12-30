@@ -187,7 +187,10 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
     });
 
     const { code, stdout, stderr } = await runProxy(
-      ["--policy", policyFile, "--audit-log", auditFile],
+      // --rewrite-outbound-secrets: this test checks that `note` is scrubbed while the allowlisted
+      // `value` passes raw (rewrite mode). By default the whole call is blocked instead; see
+      // test/outbound-secrets.test.mjs.
+      ["--policy", policyFile, "--audit-log", auditFile, "--rewrite-outbound-secrets"],
       [`${reqDeniedTool}\n`, `${reqBadArg}\n`, `${reqAllowed}\n`, `${reqVault}\n`]
     );
 

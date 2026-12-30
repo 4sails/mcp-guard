@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { redactPayload, redactText } from "./redact.mjs";
+import { PII_RULES, redactPayload, redactText } from "./redact.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import {
   detectPromptInjection,
@@ -296,6 +296,88 @@ function buildPolicyDeniedError(id, tool, ruleId, reason) {
   };
 }
 
+const PII_RULE_IDS = new Set(PII_RULES.map((r) => r.id));
+// mcp-guard's own one-way secret placeholder, as written into redacted tool results.
+const REDACTION_PLACEHOLDER_RE = /\[REDACTED:[A-Za-z0-9_.-]{1,64}\]/;
+const MAX_LISTED_LOCATIONS = 5;
+
+/**
+ * Finds string values under `node` that contain an mcp-guard redaction placeholder. Paths use
+ * the same `a.b[0]` form as `redactPayload` findings so `tools.allowSecretFields` applies.
+ */
+function findPlaceholderPaths(node, path, skipPaths, out, depth = 0) {
+  if (depth > 64 || out.length >= 100) return out;
+  if (skipPaths && path && skipPaths.has(path)) return out;
+  if (typeof node === "string") {
+    const m = REDACTION_PLACEHOLDER_RE.exec(node);
+    if (m) out.push({ path, placeholder: m[0] });
+    return out;
+  }
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => findPlaceholderPaths(item, `${path}[${idx}]`, skipPaths, out, depth + 1));
+    return out;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    findPlaceholderPaths(v, path ? `${path}.${k}` : k, skipPaths, out, depth + 1);
+  }
+  return out;
+}
+
+/**
+ * The error a client gets instead of a silently rewritten tool call. It names the rules and
+ * JSON paths so the agent (and the person) can see what to change; it never contains the
+ * secret or any part of it.
+ */
+function buildOutboundSecretError(id, tool, secretFindings, placeholders) {
+  const toolLabel = tool ? `"${tool}"` : "this tool";
+  const rules = [...new Set(secretFindings.map((f) => f.ruleId))];
+  const parts = [];
+  if (secretFindings.length > 0) {
+    const where = secretFindings
+      .slice(0, MAX_LISTED_LOCATIONS)
+      .map((f) => `${f.ruleId} in ${f.path || "the message"}`)
+      .join(", ");
+    parts.push(`contain a secret (${where})`);
+  }
+  if (placeholders.length > 0) {
+    const where = placeholders
+      .slice(0, MAX_LISTED_LOCATIONS)
+      .map((p) => `${p.placeholder} in ${p.path}`)
+      .join(", ");
+    parts.push(
+      `contain an mcp-guard redaction placeholder (${where}), probably copied from an earlier redacted result; sending it would replace the real value with the placeholder`
+    );
+  }
+  const message =
+    `Blocked by mcp-guard: the arguments of ${toolLabel} ${parts.join(" and ")}. ` +
+    "The call was not sent, so nothing was changed. Keep secrets out of tool arguments " +
+    "(for example, reference an environment variable), edit around redacted values instead of " +
+    "rewriting them, allow the field with tools.allowSecretFields in mcp-guard.json, or start " +
+    "mcp-guard with --rewrite-outbound-secrets to send the call with secrets replaced by placeholders.";
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code: -32004,
+      message,
+      data: {
+        blockedBy: "mcp-guard",
+        reason: "outbound_secret",
+        tool: tool || null,
+        rules,
+        paths: [...new Set(secretFindings.map((f) => f.path))],
+        placeholders: placeholders.map((p) => p.path),
+      },
+    },
+  };
+}
+
+/** Actions where the message was answered locally and never sent upstream. */
+export function isPreExecutionBlock(action) {
+  return action === "policy_denied" || action === "secret_blocked";
+}
+
 function shouldBlockAlerts(alerts, blockMinRules) {
   if (alerts.length === 0) return false;
   if (alerts.some((a) => a.severity === "critical")) return true;
@@ -338,6 +420,8 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     injectionThreshold = "medium",
     policy = null,
   } = options;
+  const rewriteOutboundSecrets =
+    options.rewriteOutboundSecrets ?? policy?.redaction?.rewriteOutboundSecrets ?? false;
 
   const isOutboundToolCall =
     direction === "agent->mcp" &&
@@ -398,6 +482,44 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     allowPatterns,
     skipPaths,
   });
+
+  // Phase 1b: an outbound tool call carrying a secret is blocked, not silently rewritten.
+  // Tools act on their arguments (write_file, git commit, create_or_update_file...), so a
+  // rewritten argument means the tool "succeeds" while corrupting the user's data. Same for
+  // placeholders the agent copied from a redacted result. Independent of whether a policy is
+  // loaded; tools.allowSecretFields exempts fields; --rewrite-outbound-secrets opts back in.
+  if (
+    !rewriteOutboundSecrets &&
+    direction === "agent->mcp" &&
+    parsed !== null &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    parsed.method === "tools/call"
+  ) {
+    const callTool = typeof parsed.params?.name === "string" ? parsed.params.name : "";
+    const callSkip = skipPaths ?? (policy ? getOutboundSecretSkipPaths(callTool, policy) : null);
+    // PII rewriting stays an explicit opt-in (--redact-outbound-pii); only secrets block here.
+    const secretFindings = findings.filter((f) => !PII_RULE_IDS.has(f.ruleId));
+    const placeholders =
+      parsed.params && typeof parsed.params === "object"
+        ? findPlaceholderPaths(parsed.params, "params", callSkip && callSkip.size > 0 ? callSkip : null, [])
+        : [];
+    if (secretFindings.length > 0 || placeholders.length > 0) {
+      const hasId = parsed.id !== undefined && parsed.id !== null;
+      return {
+        action: "secret_blocked",
+        message: null,
+        replyToUpstream: null,
+        replyToClient: hasId
+          ? buildOutboundSecretError(parsed.id, callTool || null, secretFindings, placeholders)
+          : null,
+        findings,
+        injectionAlerts: [],
+        policyRules: [],
+        taintedPaths: [],
+      };
+    }
+  }
 
   let sanitized = redactedPayload;
   if (willRehydrate) {
@@ -703,7 +825,7 @@ export function inspectFrame(raw, direction, options = {}) {
         repliesToClient.push(JSON.stringify(res.replyToClient));
       }
       if (res.action === "tainted") taintedCount++;
-      if (res.action === "policy_denied") policyDeniedCount++;
+      if (isPreExecutionBlock(res.action)) policyDeniedCount++;
       if (res.message !== null) {
         outBatch.push(res.message);
       } else {
@@ -712,7 +834,9 @@ export function inspectFrame(raw, direction, options = {}) {
     }
 
     let action = "forward";
-    if (outBatch.length === 0 && policyDeniedCount > 0) action = "policy_denied";
+    if (outBatch.length === 0 && policyDeniedCount > 0) {
+      action = batchItems.some((b) => b.action === "policy_denied") ? "policy_denied" : "secret_blocked";
+    }
     else if (outBatch.length === 0) action = "drop";
     else if (blockedCount > 0) action = "replace";
     else if (taintedCount > 0) action = "tainted";
@@ -785,7 +909,7 @@ function mapAuditAction(res) {
   if (
     res.action === "replace" ||
     res.action === "drop_and_reply" ||
-    res.action === "policy_denied"
+    isPreExecutionBlock(res.action)
   ) {
     return "blocked";
   }
@@ -1010,17 +1134,22 @@ export function runStdioProxy(command, args = [], options = {}) {
 
       if (res.isBatch && Array.isArray(res.batchItems)) {
         for (const item of res.batchItems) {
-          if (item.action !== "policy_denied") {
+          if (!isPreExecutionBlock(item.action)) {
             pendingCalls.remember(item.id, item.method, item.tool);
           }
         }
-      } else if (res.action !== "policy_denied") {
+      } else if (!isPreExecutionBlock(res.action)) {
         pendingCalls.remember(res.id, res.method, res.tool);
       }
 
       recordAudit("agent->mcp", res, res.method, res.tool, latencyMs);
 
-      if (res.findings.length > 0 || res.policyRules.length > 0 || res.unparseable) {
+      if (
+        res.findings.length > 0 ||
+        res.policyRules.length > 0 ||
+        res.unparseable ||
+        isPreExecutionBlock(res.action)
+      ) {
         const parts = [
           "dir=agent->mcp",
           res.method ? `method=${sanitizeLogToken(res.method)}` : null,
