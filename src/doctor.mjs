@@ -117,7 +117,9 @@ function inspectMcpConfigFile(entry) {
   try {
     ({ value: parsed, hasComments } = parseJsonc(readFileSync(entry.path, "utf8")));
   } catch (err) {
-    return emptyInspection(entry, false, `Invalid JSON: ${err?.message || err}`);
+    // Position-only message (jsonc.mjs): file text around the error may contain a secret.
+    const msg = err instanceof SyntaxError ? err.message : `Invalid JSON: could not read the file (${err?.code || "error"})`;
+    return emptyInspection(entry, false, msg);
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

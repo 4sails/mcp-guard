@@ -22,6 +22,7 @@
 export function stripJsonc(text) {
   const src = String(text);
   const out = src.split("");
+  const comments = [];
   let hasComments = false;
   let hasTrailingCommas = false;
   let hasBom = false;
@@ -29,6 +30,9 @@ export function stripJsonc(text) {
   const n = src.length;
   // Offset of the last comma seen outside strings/comments with only whitespace/comments since.
   let pendingComma = -1;
+  // Last significant character outside strings/comments. A comma only counts as "trailing"
+  // when it follows a value (`[1,]`), never `[,]`, `{,}` or `[1,,]`, which stay errors.
+  let lastSig = "";
 
   if (src.charCodeAt(0) === 0xfeff) {
     out[0] = " ";
@@ -52,11 +56,13 @@ export function stripJsonc(text) {
         i++;
       }
       i++;
+      lastSig = '"';
       continue;
     }
     if (ch === "/" && src[i + 1] === "/") {
       const start = i;
       while (i < n && src[i] !== "\n" && src[i] !== "\r") i++;
+      comments.push(src.slice(start, i));
       blank(start, i);
       hasComments = true;
       continue;
@@ -67,13 +73,16 @@ export function stripJsonc(text) {
         // Unterminated: leave it so JSON.parse reports a syntax error at this position.
         break;
       }
+      comments.push(src.slice(i, endIdx + 2));
       blank(i, endIdx + 2);
       i = endIdx + 2;
       hasComments = true;
       continue;
     }
     if (ch === ",") {
-      pendingComma = i;
+      const afterValue = lastSig !== "" && lastSig !== "[" && lastSig !== "{" && lastSig !== "," && lastSig !== ":";
+      pendingComma = afterValue ? i : -1;
+      lastSig = ",";
       i++;
       continue;
     }
@@ -83,16 +92,52 @@ export function stripJsonc(text) {
         hasTrailingCommas = true;
       }
       pendingComma = -1;
+      lastSig = ch;
       i++;
       continue;
     }
     if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
       pendingComma = -1;
+      lastSig = ch;
     }
     i++;
   }
 
-  return { json: out.join(""), hasComments, hasTrailingCommas, hasBom };
+  return { json: out.join(""), hasComments, hasTrailingCommas, hasBom, comments };
+}
+
+/** Lists the text of every `//` and block comment in `text`, in order. */
+export function listJsoncComments(text) {
+  return stripJsonc(text).comments;
+}
+
+function lineColumn(text, pos) {
+  let line = 1;
+  let col = 1;
+  for (let k = 0; k < pos && k < text.length; k++) {
+    if (text[k] === "\n") {
+      line++;
+      col = 1;
+    } else if (text[k] !== "\r") {
+      col++;
+    }
+  }
+  return { line, col };
+}
+
+/**
+ * A syntax error that says only *where* the problem is. `JSON.parse` messages quote nearby
+ * file text, which in an MCP config can be part of an API key, so they are never passed on.
+ */
+function positionError(text, pos) {
+  const { line, col } = lineColumn(text, pos);
+  const atEnd = pos >= text.trimEnd().length;
+  const err = new SyntaxError(
+    `Invalid JSON at line ${line}, column ${col}${atEnd ? " (unexpected end of input)" : ""}`
+  );
+  err.line = line;
+  err.column = col;
+  return err;
 }
 
 /**
@@ -101,8 +146,20 @@ export function stripJsonc(text) {
  */
 export function parseJsonc(text) {
   const stripped = stripJsonc(text);
+  let value;
+  try {
+    value = JSON.parse(stripped.json);
+  } catch {
+    let pos = stripped.json.length;
+    try {
+      scanTree(stripped.json);
+    } catch (scanErr) {
+      if (typeof scanErr?.position === "number") pos = scanErr.position;
+    }
+    throw positionError(String(text), pos);
+  }
   return {
-    value: JSON.parse(stripped.json),
+    value,
     hasComments: stripped.hasComments,
     hasTrailingCommas: stripped.hasTrailingCommas,
     hasBom: stripped.hasBom,
@@ -115,11 +172,20 @@ export function parseJsonc(text) {
  * to the original text. Throws on syntax errors (call `parseJsonc` first for good messages).
  */
 export function parseJsoncTree(text) {
-  const s = stripJsonc(text).json;
+  return scanTree(stripJsonc(text).json);
+}
+
+const NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const LITERAL_RE = /true|false|null/y;
+
+/** Strict JSON scanner over already-stripped text; throws `{ position }` on the first error. */
+function scanTree(s) {
   let i = 0;
 
-  const fail = () => {
-    throw new SyntaxError(`Unexpected token in JSONC at position ${i}`);
+  const fail = (at = i) => {
+    const err = new SyntaxError(`Unexpected token in JSONC at position ${at}`);
+    err.position = at;
+    throw err;
   };
   const ws = () => {
     while (i < s.length && (s[i] === " " || s[i] === "\t" || s[i] === "\n" || s[i] === "\r")) i++;
@@ -133,7 +199,13 @@ export function parseJsoncTree(text) {
     }
     if (s[i] !== '"') fail();
     i++;
-    return { type: "string", start, end: i, value: JSON.parse(s.slice(start, i)) };
+    let value;
+    try {
+      value = JSON.parse(s.slice(start, i));
+    } catch {
+      fail(start);
+    }
+    return { type: "string", start, end: i, value };
   };
   const parseValue = () => {
     ws();
@@ -191,10 +263,15 @@ export function parseJsoncTree(text) {
       }
     }
     if (ch === '"') return parseString();
-    const m = /^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(s.slice(i, i + 64));
-    if (!m) fail();
-    i += m[0].length;
-    return { type: "literal", start, end: i };
+    for (const re of [NUMBER_RE, LITERAL_RE]) {
+      re.lastIndex = i;
+      const m = re.exec(s);
+      if (m) {
+        i += m[0].length;
+        return { type: "literal", start, end: i };
+      }
+    }
+    return fail();
   };
 
   const root = parseValue();

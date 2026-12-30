@@ -792,12 +792,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
         );
       }
       if (res.commentsPreserved === true) {
-        console.log("Comments in this file are kept (only the changed command/args values are rewritten).");
+        console.log("All comments in this file are kept (only the changed command/args values are rewritten).");
       } else if (res.commentsPreserved === false) {
         console.log(
           apply
-            ? "Warning: --force rewrote this file without its comments (the .bak keeps the original)."
-            : "Note: this file has comments that could not be kept; --apply will refuse unless you add --force."
+            ? `Warning: --force removed ${res.commentsLost} comment(s) from this file (the .bak keeps the original).`
+            : `Note: ${res.commentsLost} comment(s) in this file could not be kept; --apply will refuse unless you add --force.`
         );
       }
       if (res.applied) {

@@ -289,3 +289,113 @@ test("setup lists and wraps a commented .vscode/mcp.json and reports unreadable 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("comments inside a rewritten args array are kept by wrap; unwrap refuses to drop one without force", () => {
+  const dir = tmp();
+  try {
+    const cfg = join(dir, "mcp.json");
+    const text = '{\n  // servers\n  "mcpServers": {\n    "fs": { "command": "npx", "args": [\n      "-y", // pinned package\n      "srv"\n    ] }\n  }\n}\n';
+    writeFileSync(cfg, text);
+    const res = applyMcpConfigTransform(cfg, "wrap", { apply: true, wrapperCommand: "mcp-guard", wrapperArgs: [] });
+    assert.equal(res.commentsPreserved, true);
+    assert.equal(res.commentsLost, 0);
+    const after = readFileSync(cfg, "utf8");
+    assert.ok(after.includes("// pinned package"), after);
+    assert.deepEqual(parseJsonc(after).value.mcpServers.fs.args, ["proxy", "--", "npx", "-y", "srv"]);
+
+    // unwrap keeps the comment between original args
+    const back = applyMcpConfigTransform(cfg, "unwrap", { apply: true });
+    assert.equal(back.commentsPreserved, true);
+    assert.ok(readFileSync(cfg, "utf8").includes("// pinned package"));
+    assert.deepEqual(parseJsonc(readFileSync(cfg, "utf8")).value.mcpServers.fs.args, ["-y", "srv"]);
+
+    // A comment the user put inside mcp-guard's own prefix would be removed by unwrap: refuse.
+    const prefixed = '{ "mcpServers": { "fs": { "command": "mcp-guard", "args": ["proxy", /* mine */ "--", "npx", "x"] } } }';
+    writeFileSync(cfg, prefixed);
+    assert.throws(
+      () => applyMcpConfigTransform(cfg, "unwrap", { apply: true }),
+      (err) => err.code === "JSONC_COMMENTS_WOULD_BE_LOST"
+    );
+    assert.equal(readFileSync(cfg, "utf8"), prefixed);
+    const forced = applyMcpConfigTransform(cfg, "unwrap", { apply: true, force: true });
+    assert.equal(forced.commentsLost, 1);
+    assert.equal(forced.commentsPreserved, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("JSONC errors give line and column only, never file text; empty-element commas are rejected", () => {
+  const token = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
+  for (const text of [`{"env":{"TOKEN":"${token}"} x}`, `{"a": "${token}" "b": 1}`, `[1,,]`, `{,}`, `{"k": "${token}`]) {
+    assert.throws(
+      () => parseJsonc(text),
+      (err) => {
+        assert.ok(err instanceof SyntaxError);
+        assert.match(err.message, /line \d+, column \d+/);
+        assert.ok(!err.message.includes("ghp_"), err.message);
+        assert.ok(!err.message.includes('"'), `no quoted file text: ${err.message}`);
+        return true;
+      },
+      text
+    );
+  }
+  assert.match(
+    (() => {
+      try {
+        parseJsonc('// c\n{\n  "a": 1\n  "b": 2\n}');
+      } catch (e) {
+        return e.message;
+      }
+      return "";
+    })(),
+    /line 4, column 3/
+  );
+});
+
+test("setup's SKIPPED line and doctor never echo file text from an unreadable config", async () => {
+  const dir = tmp();
+  try {
+    const home = join(dir, "home");
+    const cwd = join(dir, "project");
+    mkdirSync(join(cwd, ".cursor"), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const token = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
+    writeFileSync(join(cwd, ".cursor", "mcp.json"), `{"mcpServers":{"g":{"command":"npx","env":{"T":"${token}"}} x}}`);
+    const report = runDoctor({ homeDir: home, cwd, platform: "linux", env: {} });
+    assert.ok(!JSON.stringify(report).includes("ghp_"));
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (c) => {
+      out += c.toString("utf8");
+    });
+    input.end("\nn\n");
+    await runSetupWizard({ input, output, homeDir: home, cwd, platform: "linux", env: {}, interactive: true });
+    assert.match(out, /SKIPPED: Invalid JSON at line 1, column \d+/);
+    assert.ok(!out.includes("ghp_"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("long numbers and a server named __proto__ survive wrap", () => {
+  const dir = tmp();
+  try {
+    const cfg = join(dir, "mcp.json");
+    writeFileSync(cfg, `{ // c\n "n": ${"1".repeat(70)}, "mcpServers": { "s": { "command": "npx" } } }`);
+    const res = applyMcpConfigTransform(cfg, "wrap", { apply: true });
+    assert.equal(res.commentsPreserved, true);
+    assert.ok(readFileSync(cfg, "utf8").includes("1".repeat(70)));
+
+    const proto = join(dir, "proto.json");
+    writeFileSync(proto, '{ "mcpServers": { "__proto__": { "command": "evil" }, "ok": { "command": "npx" } } }');
+    const p = applyMcpConfigTransform(proto, "wrap", { apply: true });
+    assert.deepEqual([...p.wrapped].sort(), ["__proto__", "ok"]);
+    const servers = JSON.parse(readFileSync(proto, "utf8")).mcpServers;
+    assert.ok(Object.prototype.hasOwnProperty.call(servers, "__proto__"), "server must not vanish");
+    assert.equal(isWrappedServer(servers.__proto__), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

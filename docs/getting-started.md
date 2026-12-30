@@ -68,9 +68,11 @@ npx -y @4sails/mcp-guard ui --policy ./mcp-guard.json --audit-log ./mcp-audit.js
 
 Configs are read as JSONC, so `//` and `/* */` comments and trailing commas (which VS Code allows)
 are fine. When `wrap`/`unwrap` change a file that has comments, only the affected `command` and
-`args` values are rewritten in place and every comment stays. If that ever cannot be done safely,
-the file is left untouched with an error; `--force` rewrites it without comments (the `.bak`
-keeps the original). With `--auto`, a file that cannot be read or written is reported and
+`args` values are rewritten in place: `wrap` adds its items in front of your original `args`
+(comments between them stay), and `unwrap` removes only the items mcp-guard added. If any comment
+would be lost, the file is left untouched with an error saying how many; `--force` writes it
+anyway (the `.bak` keeps the original). Syntax errors are reported as line and column only,
+never with surrounding file text, because that text may contain a secret. With `--auto`, a file that cannot be read or written is reported and
 skipped, the other files are still processed, and the exit code is `2`.
 
 Claude Code rewrites `~/.claude.json` while it runs, so quit Claude Code before wrapping or

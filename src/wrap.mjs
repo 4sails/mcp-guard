@@ -12,7 +12,13 @@
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { redactText } from "./redact.mjs";
-import { applyTextEdits, findMember, parseJsonc, parseJsoncTree } from "./jsonc.mjs";
+import {
+  applyTextEdits,
+  findMember,
+  listJsoncComments,
+  parseJsonc,
+  parseJsoncTree,
+} from "./jsonc.mjs";
 
 const PKG_VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8")
@@ -65,6 +71,14 @@ function requireServerMaps(config) {
 }
 
 /** Returns a copy of `config` with the value at `path` replaced (copies only along the path). */
+/**
+ * Sets an own property even for names like `__proto__` (a server may be called that, and a
+ * plain assignment would change the object's prototype and silently drop the server).
+ */
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
 function setAtPath(config, path, value) {
   if (path.length === 0) return value;
   const [head, ...rest] = path;
@@ -81,11 +95,11 @@ function transformServerMaps(config, options, visit) {
     const nextServers = {};
     for (const [name, entry] of Object.entries(map.servers)) {
       if (filterSet && !filterSet.has(name)) {
-        nextServers[name] = entry;
+        setOwn(nextServers, name, entry);
         continue;
       }
       const replaced = visit(name, entry, serverLabel(name, map));
-      nextServers[name] = replaced ?? entry;
+      setOwn(nextServers, name, replaced ?? entry);
       if (replaced) changedEntries.push({ path: [...map.path, name], entry: replaced });
     }
     next = setAtPath(next, map.path, nextServers);
@@ -288,9 +302,9 @@ function maskEnvValues(servers) {
           maskedEnv[k] = v;
         }
       }
-      maskedServers[name] = { ...entry, env: maskedEnv };
+      setOwn(maskedServers, name, { ...entry, env: maskedEnv });
     } else {
-      maskedServers[name] = entry;
+      setOwn(maskedServers, name, entry);
     }
   }
   return maskedServers;
@@ -304,15 +318,58 @@ function maskConfigSecretsForDiff(config) {
   return masked;
 }
 
+function getAtPath(value, path) {
+  let cur = value;
+  for (const key of path) {
+    if (!cur || typeof cur !== "object" || !Object.prototype.hasOwnProperty.call(cur, key)) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+function isSuffix(longer, shorter) {
+  if (shorter.length > longer.length) return false;
+  const off = longer.length - shorter.length;
+  return shorter.every((v, i) => isDeepStrictEqual(v, longer[off + i]));
+}
+
+/** Edits that turn the array node `node` (original values `oldArr`) into `newArr`. */
+function argsEdits(rawText, node, oldArr, newArr) {
+  const items = node.items;
+  if (isSuffix(newArr, oldArr)) {
+    // wrap: new items go in front; the original items and any comments between them stay.
+    const added = newArr.slice(0, newArr.length - oldArr.length).map((a) => JSON.stringify(a));
+    if (added.length === 0) return [];
+    // No trailing space when the original items start on the next line.
+    const sep = items.length === 0 ? "" : /^[ \t]*\r?\n/.test(rawText.slice(node.start + 1)) ? "," : ", ";
+    return [{ start: node.start + 1, end: node.start + 1, text: `${added.join(", ")}${sep}` }];
+  }
+  if (isSuffix(oldArr, newArr)) {
+    // unwrap: mcp-guard's own prefix items go; the remaining original items stay as written.
+    const k = oldArr.length - newArr.length;
+    if (k === 0) return [];
+    if (k < items.length) return [{ start: node.start + 1, end: items[k].start, text: "" }];
+    let end = items[items.length - 1].end;
+    const rest = /^[ \t\r\n]*,/.exec(rawText.slice(end));
+    if (rest) end += rest[0].length;
+    return [{ start: node.start + 1, end, text: "" }];
+  }
+  return [{ start: node.start, end: node.end, text: `[${newArr.map((a) => JSON.stringify(a)).join(", ")}]` }];
+}
+
 /**
- * Rewrites only the changed servers' `command` and `args` values inside the original JSONC
- * text, keeping comments and formatting everywhere else. Returns the new text, or `null` when
- * the edit cannot be proven correct (the caller then refuses or, with `force`, re-serializes).
+ * Rewrites only the changed servers' `command` and `args` inside the original JSONC text,
+ * keeping comments and formatting everywhere else (including comments between `args` items:
+ * wrap inserts in front of them, unwrap removes only mcp-guard's own prefix). Returns
+ * `{ text, lost }` (`lost` = comments that did not survive), or `null` when the edit cannot be
+ * proven correct (the caller then refuses or, with `force`, re-serializes).
  */
 function editJsoncPreservingComments(rawText, changedEntries, expectedConfig) {
   let tree;
+  let original;
   try {
     tree = parseJsoncTree(rawText);
+    original = parseJsonc(rawText).value;
   } catch {
     return null;
   }
@@ -328,12 +385,18 @@ function editJsoncPreservingComments(rawText, changedEntries, expectedConfig) {
     const cmd = findMember(node, "command");
     if (!cmd) return null;
     edits.push({ start: cmd.value.start, end: cmd.value.end, text: JSON.stringify(entry.command) });
-    const argsText = `[${entry.args.map((a) => JSON.stringify(a)).join(", ")}]`;
     const args = findMember(node, "args");
-    if (args) {
-      edits.push({ start: args.value.start, end: args.value.end, text: argsText });
+    const oldArgs = getAtPath(original, [...path, "args"]);
+    if (args && args.value.type === "array" && Array.isArray(oldArgs)) {
+      edits.push(...argsEdits(rawText, args.value, oldArgs, entry.args));
+    } else if (args) {
+      edits.push({ start: args.value.start, end: args.value.end, text: `[${entry.args.map((a) => JSON.stringify(a)).join(", ")}]` });
     } else {
-      edits.push({ start: cmd.value.end, end: cmd.value.end, text: `, "args": ${argsText}` });
+      edits.push({
+        start: cmd.value.end,
+        end: cmd.value.end,
+        text: `, "args": [${entry.args.map((a) => JSON.stringify(a)).join(", ")}]`,
+      });
     }
   }
   let edited;
@@ -344,7 +407,16 @@ function editJsoncPreservingComments(rawText, changedEntries, expectedConfig) {
   } catch {
     return null;
   }
-  return edited;
+  // Count comments that did not survive (multiset difference), so messages stay truthful.
+  const remaining = new Map();
+  for (const c of listJsoncComments(edited)) remaining.set(c, (remaining.get(c) ?? 0) + 1);
+  let lost = 0;
+  for (const c of listJsoncComments(rawText)) {
+    const left = remaining.get(c) ?? 0;
+    if (left > 0) remaining.set(c, left - 1);
+    else lost++;
+  }
+  return { text: edited, lost };
 }
 
 function writeFileAtomically(filePath, content) {
@@ -382,7 +454,8 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   try {
     ({ value: parsed, hasComments } = parseJsonc(rawBefore));
   } catch (err) {
-    throw new Error(`Invalid JSON in ${filePath}: ${err.message}`);
+    // err.message is position-only (see jsonc.mjs): no file text, which may hold a secret.
+    throw new Error(`${filePath}: ${err.message}`);
   }
 
   const result =
@@ -408,24 +481,28 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   // Files with comments: edit in place so the comments survive; never drop them silently.
   let textToWrite = formattedAfter;
   let commentsPreserved = null;
+  let commentsLost = 0;
   if (hasComments && result.changed) {
+    const total = listJsoncComments(rawBefore).length;
     const edited = preserveComments
       ? editJsoncPreservingComments(rawBefore, result.changedEntries, result.config)
       : null;
-    if (edited !== null) {
-      textToWrite = edited;
+    if (edited !== null && edited.lost === 0) {
+      textToWrite = edited.text;
       commentsPreserved = true;
-    } else if (force) {
-      commentsPreserved = false;
-    } else if (apply) {
-      const err = new Error(
-        `${filePath} contains comments that mcp-guard could not keep while rewriting it. ` +
-          "Nothing was written. Re-run with --force to rewrite it without comments (the .bak keeps the original)."
-      );
-      err.code = "JSONC_COMMENTS_WOULD_BE_LOST";
-      throw err;
     } else {
+      // Some (edited.lost) or all comments would go.
+      commentsLost = edited !== null ? edited.lost : total;
       commentsPreserved = false;
+      if (apply && !force) {
+        const err = new Error(
+          `${filePath}: ${commentsLost} of ${total} comment(s) could not be kept while rewriting it. ` +
+            "Nothing was written. Re-run with --force to write it anyway (the .bak keeps the original)."
+        );
+        err.code = "JSONC_COMMENTS_WOULD_BE_LOST";
+        throw err;
+      }
+      if (edited !== null) textToWrite = edited.text;
     }
   }
 
@@ -440,6 +517,7 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
     ...result,
     hasComments,
     commentsPreserved,
+    commentsLost,
     applied: Boolean(apply && result.changed),
     backupPath,
     diff,

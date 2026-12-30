@@ -434,8 +434,10 @@ export interface ApplyWrapResult {
   diff: string;
   /** The file had `//` or block comments (it is read as JSONC). */
   hasComments: boolean;
-  /** `true` comments kept, `false` they would be / were dropped (`force`), `null` not applicable. */
+  /** `true` every comment kept, `false` some would be / were dropped (`force`), `null` not applicable. */
   commentsPreserved: boolean | null;
+  /** How many comments would be / were removed (0 when all are kept). */
+  commentsLost: number;
 }
 
 export interface SpawnSpec {
