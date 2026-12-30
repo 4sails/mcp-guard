@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Outbound tool calls carrying secrets are now blocked instead of silently rewritten (`src/proxy.mjs`, `src/http-proxy.mjs`):** before, `write_file {content: "OPENAI_API_KEY=sk-proj-…"}` through a filesystem server "succeeded" but the file on disk got `[REDACTED:OPENAI_API_KEY]`. Now an outbound `tools/call` whose arguments contain a detected secret, or an mcp-guard `[REDACTED:…]` placeholder the agent copied from a redacted result, is answered with JSON-RPC error `-32004` naming the rules and JSON paths (never the secret) and is not sent upstream. `tools.allowSecretFields` still exempts fields. The old behaviour is opt-in with `--rewrite-outbound-secrets` or the policy key `redaction.rewriteOutboundSecrets: true`. Inbound redaction is unchanged; other outbound messages and opt-in outbound PII are still redacted in place.
+- **`wrap` and `setup` give filesystem/git/code servers `--default-no-pii` (`src/wrap.mjs`, `src/setup.mjs`, `src/proxy-core.mjs`):** `@modelcontextprotocol/server-filesystem`, `@modelcontextprotocol/server-git`, `mcp-server-git` / `mcp_server_git`, `mcp-server-filesystem`, `desktop-commander` and `@cyanheads/git-mcp-server` no longer get PII placeholders in file contents (secrets are still redacted). It is a low-priority default: an explicit `--no-pii`, then the policy's `redaction.redactPii`, then any explicit pseudonymize/re-hydrate choice win over it. It applies only when no PII flag was chosen; both commands print a note naming the servers, and `--keep-pii` (`wrap` and `setup`) turns it off. README has a new "What redaction changes" note.
+- **Outbound checks treat the method name case-insensitively (`src/proxy.mjs`):** `TOOLS/CALL` no longer skips `tools.deny` or the secret block.
+- **Documentation example credentials pass outbound (`src/proxy.mjs`):** AWS's published example key pair (`AKIAIOSFODNN7EXAMPLE`, `wJalrXUtnFEMI/…EXAMPLEKEY`, `je7MtGbClwBF/…EXAMPLEKEY`) and jwt.io's sample token are neither blocked nor rewritten in agent→MCP traffic (exact matches only; inbound redaction is unchanged). The `-32004` error now carries a ready-to-paste `tools.allowSecretFields` snippet for the matched fields (`error.data.allowSecretFields`), and never echoes a tool name that is itself a secret.
+
+### Added
+- **`--rewrite-outbound-secrets`** (`proxy`, `http-proxy`, `wrap`), **`--default-no-pii`** (`proxy`, `http-proxy`; written by `wrap`), **`--keep-pii`** (`wrap`, `setup`), `formatCodeServerNote()`, the `defaultRedactPii` inspect option, policy key **`redaction.rewriteOutboundSecrets`**, `inspectFrame` action `secret_blocked` (audited as `blocked`), and `wrapMcpConfig()` option `codeServerNoPii` / result `noPiiDefaulted`.
+
 ## [1.1.2] - 2026-12-30
 
 ### Fixed
