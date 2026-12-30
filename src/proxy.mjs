@@ -415,6 +415,16 @@ function buildOutboundSecretError(id, tool, secretFindings, placeholders) {
   };
 }
 
+/**
+ * The method / tool name as it may appear in audit logs, stderr and pending-call tracking:
+ * secret-scrubbed the same way the -32004 reply scrubs it, so a key used as a tool name never
+ * reaches a log (PII is left alone: tool names like "email_send" are not PII).
+ */
+function safeLabel(value) {
+  if (typeof value !== "string" || value.length === 0) return value;
+  return redactText(value, { redactPii: false }).text;
+}
+
 /** Actions where the message was answered locally and never sent upstream. */
 export function isPreExecutionBlock(action) {
   return action === "policy_denied" || action === "secret_blocked";
@@ -857,7 +867,7 @@ export function inspectFrame(raw, direction, options = {}) {
         item && typeof item === "object" && item.id !== undefined && item.id !== null
           ? item.id
           : null;
-      batchItems.push({ id: itemId, method: itemMethod, tool: itemTool, action: res.action });
+      batchItems.push({ id: itemId, method: safeLabel(itemMethod), tool: safeLabel(itemTool), action: res.action });
 
       allFindings.push(...res.findings);
       allAlerts.push(...res.injectionAlerts);
@@ -932,8 +942,8 @@ export function inspectFrame(raw, direction, options = {}) {
     taintedPaths: res.taintedPaths,
     unparseable: false,
     id,
-    method,
-    tool,
+    method: safeLabel(method),
+    tool: safeLabel(tool),
   };
 }
 

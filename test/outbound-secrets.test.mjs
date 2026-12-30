@@ -378,3 +378,19 @@ test("the code-server default also reaches Claude Code per-project servers, labe
   assert.deepEqual(res.noPiiDefaulted, ["fs (project /work/app)"]);
   assert.ok(res.config.projects["/work/app"].mcpServers.fs.args.includes("--default-no-pii"));
 });
+
+test("a secret used as the tool name never reaches the audit log or the stderr line", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-toolname-"));
+  try {
+    const log = join(dir, "audit.jsonl");
+    const r = await runProxy(["--audit-log", log], [call(81, OPENAI_KEY, { c: 1 })]);
+    const text = readFileSync(log, "utf8");
+    assert.ok(!text.includes(OPENAI_KEY.slice(0, 12)), text);
+    assert.ok(!r.stderr.includes(OPENAI_KEY.slice(0, 12)), r.stderr);
+    assert.match(text, /"tool":"\[REDACTED:OPENAI_API_KEY\]"/);
+    const res = inspectFrame(call(83, OPENAI_KEY, {}), "agent->mcp", {});
+    assert.equal(res.tool, "[REDACTED:OPENAI_API_KEY]");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

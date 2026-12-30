@@ -594,12 +594,24 @@ function isInside(root, p) {
 function resolveLinkTarget(filePath, linkRoots) {
   const given = resolve(filePath);
   const realPath = realpathSync(given);
-  // Compare against the real form of the link's own folder, so /tmp vs /private/tmp (macOS)
-  // or a symlinked parent directory alone does not count as "through a link".
+  const roots = (linkRoots && linkRoots.length > 0 ? linkRoots : [dirname(given), homedir()]).map((r) => ({
+    raw: resolve(r),
+    real: realOrSelf(r),
+  }));
+  const insideAnyRoot = (p) => roots.some((r) => isInside(r.real, p));
+  // Find the root the given path lies under. Every folder between that root and the file is
+  // then checked, so a linked parent (`.cursor -> /elsewhere`) counts as well as a linked file,
+  // while links *above* the root (macOS /tmp -> /private/tmp) are absorbed by its real form.
+  const holder = roots.find((r) => isInside(r.raw, given)) ?? roots.find((r) => isInside(r.real, given));
+  if (holder) {
+    const base = isInside(holder.raw, given) ? holder.raw : holder.real;
+    const expected = join(holder.real, relative(base, given));
+    const viaLink = realPath !== expected;
+    return { realPath, viaLink, outsideRoots: viaLink && !insideAnyRoot(realPath) };
+  }
+  // A path outside every root (the user named it explicitly): only its own last hop matters.
   const viaLink = realPath !== join(realOrSelf(dirname(given)), basename(given));
-  if (!viaLink) return { realPath, viaLink: false, outsideRoots: false };
-  const roots = (linkRoots && linkRoots.length > 0 ? linkRoots : [dirname(given), homedir()]).map(realOrSelf);
-  return { realPath, viaLink: true, outsideRoots: !roots.some((r) => isInside(r, realPath)) };
+  return { realPath, viaLink, outsideRoots: viaLink && !insideAnyRoot(realPath) };
 }
 
 /**

@@ -6,6 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { SEVERITY_RANK } from "./injection.mjs";
+import { parseJsonc } from "./jsonc.mjs";
 import { SECRET_RULES, PII_RULES, compileSafeRegex } from "./redact.mjs";
 
 const BUILT_IN_RULE_IDS = new Set([
@@ -408,8 +409,16 @@ export function loadPolicyFile(filePath) {
   let parsed;
   try {
     parsed = JSON.parse(rawText);
-  } catch (err) {
-    throw new Error(`Invalid JSON in policy file ${filePath}: ${err.message}`);
+  } catch {
+    // V8's message quotes text around the error, which can be a secret (e.g. an allowPattern).
+    // Report only the position, using the JSONC reader's position-only errors.
+    let where = "comments and trailing commas are not allowed";
+    try {
+      parseJsonc(rawText);
+    } catch (jsoncErr) {
+      where = jsoncErr.message.replace(/^Invalid JSON /, "");
+    }
+    throw new Error(`Invalid JSON in policy file ${filePath}: ${where}`);
   }
   return validatePolicy(parsed);
 }

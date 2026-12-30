@@ -223,3 +223,31 @@ test("CLI: wrap through an outside symlink refuses without --follow-links and na
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a symlinked parent folder that leads outside the roots is refused too (.cursor -> /outside)", { skip: !POSIX }, () => {
+  const dir = tmp();
+  try {
+    const proj = join(dir, "proj");
+    const outside = join(dir, "outside", "dir");
+    mkdirSync(proj, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "mcp.json"), CONFIG);
+    symlinkSync(outside, join(proj, ".cursor"));
+    const cfg = join(proj, ".cursor", "mcp.json");
+    assert.throws(
+      () => applyMcpConfigTransform(cfg, "wrap", { apply: true, linkRoots: [proj, join(dir, "home")] }),
+      (err) => err.code === "SYMLINK_OUTSIDE_ROOT"
+    );
+    assert.equal(readFileSync(join(outside, "mcp.json"), "utf8"), CONFIG);
+    const preview = applyMcpConfigTransform(cfg, "wrap", { linkRoots: [proj] });
+    assert.equal(preview.realPath, realpathSync(join(outside, "mcp.json")));
+    // A plain file under the roots is not reported as a link, even when a folder above the
+    // roots is itself a symlink (macOS /tmp -> /private/tmp).
+    writeFileSync(join(proj, ".mcp.json"), CONFIG);
+    const plain = applyMcpConfigTransform(join(proj, ".mcp.json"), "wrap", { apply: true, linkRoots: [proj] });
+    assert.equal(plain.realPath, null);
+    assert.equal(plain.applied, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  loadPolicyFile,
   matchGlob,
   validatePolicy,
   evaluateToolCallPolicy,
@@ -231,6 +232,27 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
       .map((l) => JSON.parse(l));
     assert.ok(entries.some((e) => e.action === "blocked" && e.rules.includes("POLICY_TOOL_DENIED")));
     assert.ok(entries.some((e) => e.action === "blocked" && e.rules.includes("POLICY_ARG_CONSTRAINT")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadPolicyFile reports a syntax error by line and column, never quoting file text", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-policy-err-"));
+  try {
+    const p = join(dir, "mcp-guard.json");
+    const token = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
+    writeFileSync(p, `{"redaction": {"allowPatterns": ["${token}"] x}}`);
+    assert.throws(
+      () => loadPolicyFile(p),
+      (err) => {
+        assert.match(err.message, /line 1, column \d+/);
+        assert.ok(!err.message.includes("ghp_"), err.message);
+        return true;
+      }
+    );
+    writeFileSync(p, '{ // comments are not JSON\n "tools": {} }');
+    assert.throws(() => loadPolicyFile(p), /line 1, column|comments/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
