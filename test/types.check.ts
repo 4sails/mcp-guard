@@ -1,4 +1,5 @@
 import {
+  buildSarifLog,
   redactText,
   redactPayload,
   shannonEntropy,
@@ -56,6 +57,8 @@ import {
   type HttpProxyHandle,
   type PiiPseudonymizer,
   type Severity,
+  type SarifLog,
+  type SarifLevel,
 } from "@4sails/mcp-guard";
 
 const entropy: number = shannonEntropy("abc123");
@@ -112,6 +115,12 @@ const guarded: GuardMcpResult<{ facts: Array<{ id: string }> }> = guardMcpRespon
     taintUntrusted: true,
   }
 );
+
+const sarifLog: SarifLog = buildSarifLog(
+  [{ report: guarded.report, uri: "fixtures/export.json", source: "{}", startLine: 1 }],
+  { toolVersion: "1.2.0", customRules: [{ id: "ACME_ID", severity: "medium" }] }
+);
+const sarifLevel: SarifLevel | undefined = sarifLog.runs[0]?.results[0]?.level;
 
 const hash: string = hashSecret("secret");
 const auditEntry = buildAuditEntry({
@@ -208,4 +217,6 @@ void [
   INJECTION_PATTERNS,
   SEVERITY_RANK,
   runStdioProxy,
+  sarifLog,
+  sarifLevel,
 ];

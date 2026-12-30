@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { parseJsonc } from "../src/jsonc.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   guardMcpResponse,
   createPiiPseudonymizer,
@@ -23,6 +25,7 @@ import {
   startUiServer,
   SEVERITY_RANK,
   DEFAULT_MAX_FRAME_DEPTH,
+  buildSarifLog,
 } from "../src/index.mjs";
 
 const PKG = JSON.parse(
@@ -77,6 +80,7 @@ const VALUE_FLAGS = new Set([
   "--preset",
   "--allow-host",
   "--allow-origin",
+  "--format",
 ]);
 
 function printHelp() {
@@ -138,10 +142,13 @@ Runtime & CI Commands:
       Refuses foreign Host headers and browser Origins other than its own or --allow-origin (403);
       Cookie headers are not forwarded upstream unless --forward-cookies.
 
-  mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
+  mcp-guard scan <file.json|-> [more files...] [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
                  [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
                  [--injection-threshold <low|medium|high|critical>] [--taint-untrusted] [--show-previews]
+                 [--format <json|sarif>]
       Scan a JSON or JSONL export (or '-' for stdin). Exits 0 if clean, 1 if findings exist, 2 on error.
+      --format sarif prints SARIF 2.1.0 for GitHub code scanning (several files allowed; values,
+      previews and hashes are never included).
 
   mcp-guard policy test <mcp-guard.json> <toolName> ['{"arg":"val"}'] [--json]
       Dry-run a tool call against mcp-guard.json offline. Exits 0 if allowed, 1 if denied, 2 on error.
@@ -212,7 +219,7 @@ const COMMAND_FLAGS = {
   },
   demo: { value: new Set(), bool: new Set() },
   scan: {
-    value: new Set(["--scopes", "--allow-domain", "--injection-threshold", "--policy"]),
+    value: new Set(["--scopes", "--allow-domain", "--injection-threshold", "--policy", "--format"]),
     bool: new Set(["--jsonl", "--no-pii", "--pseudonymize-pii", "--taint-untrusted", "--show-previews"]),
   },
   proxy: {
@@ -483,24 +490,38 @@ function readInputSource(filePath) {
   }
 }
 
+/**
+ * Where a JSON text is invalid, without quoting it: JSON.parse messages include nearby input,
+ * which in an MCP export can be part of a secret (same rule as the policy loader).
+ */
+function jsonErrorWhere(text) {
+  try {
+    parseJsonc(text);
+  } catch (err) {
+    return String(err?.message ?? "").replace(/^Invalid JSON /, "") || "unknown position";
+  }
+  // Valid JSONC but not JSON: comments or trailing commas.
+  return "comments or trailing commas are not allowed";
+}
+
 function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
   if (!forceJsonl) {
     try {
       return { format: "json", data: JSON.parse(raw) };
-    } catch (jsonErr) {
+    } catch {
       const nonEmptyLines = raw
         .split(/\r?\n/)
-        .map((text, idx) => ({ line: idx + 1, text: text.trim() }))
+        .map((text, idx) => ({ line: idx + 1, raw: text, text: text.trim() }))
         .filter((entry) => entry.text.length > 0);
 
       if (nonEmptyLines.length > 1) {
         const records = [];
         for (const entry of nonEmptyLines) {
           try {
-            records.push({ line: entry.line, value: JSON.parse(entry.text) });
-          } catch (lineErr) {
+            records.push({ line: entry.line, value: JSON.parse(entry.text), source: entry.raw });
+          } catch {
             console.error(
-              `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${lineErr.message}`
+              `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${jsonErrorWhere(entry.raw)}`
             );
             process.exit(2);
           }
@@ -508,14 +529,14 @@ function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
         return { format: "jsonl", records };
       }
 
-      console.error(`Error: invalid JSON in ${sourceLabel}: ${jsonErr.message}`);
+      console.error(`Error: invalid JSON in ${sourceLabel}: ${jsonErrorWhere(raw)}`);
       process.exit(2);
     }
   }
 
   const nonEmptyLines = raw
     .split(/\r?\n/)
-    .map((text, idx) => ({ line: idx + 1, text: text.trim() }))
+    .map((text, idx) => ({ line: idx + 1, raw: text, text: text.trim() }))
     .filter((entry) => entry.text.length > 0);
 
   if (nonEmptyLines.length === 0) {
@@ -526,10 +547,10 @@ function parseJsonOrJsonl(raw, forceJsonl, sourceLabel) {
   const records = [];
   for (const entry of nonEmptyLines) {
     try {
-      records.push({ line: entry.line, value: JSON.parse(entry.text) });
-    } catch (lineErr) {
+      records.push({ line: entry.line, value: JSON.parse(entry.text), source: entry.raw });
+    } catch {
       console.error(
-        `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${lineErr.message}`
+        `Error: invalid JSONL at ${sourceLabel}:${entry.line}: ${jsonErrorWhere(entry.raw)}`
       );
       process.exit(2);
     }
@@ -624,6 +645,38 @@ function sanitizeReportForCli(report, showPreviews) {
   };
 }
 
+/**
+ * SARIF artifact URI for a scanned path: relative to the working directory (resolved against
+ * %SRCROOT%, which GitHub maps to the repository root) when the file is inside it, otherwise an
+ * absolute file: URI. Each segment is percent-encoded so spaces and the like stay valid.
+ */
+function toArtifactUri(filePath) {
+  if (filePath === "-") return { uri: "stdin" };
+  const abs = resolve(filePath);
+  const rel = relative(process.cwd(), abs);
+  if (rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)) {
+    return { uri: rel.split(sep).map((seg) => encodeURIComponent(seg)).join("/") };
+  }
+  return { uri: pathToFileURL(abs).href };
+}
+
+/**
+ * Prints a report and exits once it is fully written. stdout to a pipe is asynchronous on macOS,
+ * so console.log() followed by process.exit() cut large reports (SARIF logs are > 64 KiB) short.
+ * Never resolves; await it so no later command code runs.
+ */
+function printAndExit(text, code) {
+  return new Promise(() => {
+    // A closed pipe (EPIPE) or full disk must not look like a clean scan: exit 2, never 0.
+    const failed = (err) => {
+      console.error(`Error: could not write the report to stdout (${err?.code || err?.message || err}).`);
+      process.exit(2);
+    };
+    process.stdout.once("error", failed);
+    process.stdout.write(`${text}\n`, (err) => (err ? failed(err) : process.exit(code)));
+  });
+}
+
 /** guardMcpResponse, but an over-deep input is a clean usage error (exit 2), not a crash. */
 function guardOrExit(value, opts, label) {
   try {
@@ -645,6 +698,25 @@ if (cmd === "scan") {
 
   if (!filePath) {
     console.error("Error: specify a JSON/JSONL file path or '-' for stdin (e.g. mcp-guard scan payload.json)");
+    process.exit(2);
+  }
+
+  const formatRaw = getFlagValue(scanArgs, "--format");
+  const format = formatRaw === null ? "json" : formatRaw.trim().toLowerCase();
+  if (format !== "json" && format !== "sarif") {
+    console.error(`Error: invalid --format "${formatRaw}". Expected one of: json, sarif.`);
+    process.exit(2);
+  }
+  if (format === "sarif" && scanArgs.includes("--show-previews")) {
+    console.error("Error: --show-previews cannot be used with --format sarif (SARIF never carries secret previews).");
+    process.exit(2);
+  }
+  if (positionals.length > 1 && format !== "sarif") {
+    console.error("Error: scanning several files at once needs --format sarif; the JSON report covers one file.");
+    process.exit(2);
+  }
+  if (positionals.filter((p) => p === "-").length > 1) {
+    console.error("Error: '-' (stdin) can be given only once.");
     process.exit(2);
   }
 
@@ -690,6 +762,36 @@ if (cmd === "scan") {
       : (policy?.injection?.taintUntrusted ?? false),
   };
 
+  if (format === "sarif") {
+    const scans = [];
+    let unsafe = false;
+    for (const path of positionals) {
+      const raw = readInputSource(path);
+      const label = path === "-" ? "stdin" : path;
+      const parsed = parseJsonOrJsonl(raw, forceJsonl, label);
+      const { uri } = toArtifactUri(path);
+      if (parsed.format === "jsonl") {
+        for (const entry of parsed.records) {
+          const res = guardOrExit(entry.value, guardOpts, `${label}:${entry.line}`);
+          if (!res.report.safe) unsafe = true;
+          scans.push({ report: res.report, uri, source: entry.source, startLine: entry.line });
+        }
+      } else {
+        const res = guardOrExit(parsed.data, guardOpts, label);
+        if (!res.report.safe) unsafe = true;
+        scans.push({ report: res.report, uri, source: raw });
+      }
+    }
+    const log = buildSarifLog(scans, {
+      toolVersion: VERSION,
+      customRules: policy?.redaction?.customRules ?? null,
+    });
+    for (const n of log.runs[0].invocations?.[0]?.toolExecutionNotifications ?? []) {
+      console.error(`Warning: ${n.message.text}`);
+    }
+    await printAndExit(JSON.stringify(log, null, 2), unsafe ? 1 : 0);
+  }
+
   const raw = readInputSource(filePath);
   const sourceLabel = filePath === "-" ? "stdin" : filePath;
   const parsed = parseJsonOrJsonl(raw, forceJsonl, sourceLabel);
@@ -721,13 +823,11 @@ if (cmd === "scan") {
       records,
     };
 
-    console.log(JSON.stringify(aggregate, null, 2));
-    process.exit(aggregate.safe ? 0 : 1);
+    await printAndExit(JSON.stringify(aggregate, null, 2), aggregate.safe ? 0 : 1);
   }
 
   const result = guardOrExit(parsed.data, guardOpts, sourceLabel);
-  console.log(JSON.stringify(sanitizeReportForCli(result.report, showPreviews), null, 2));
-  process.exit(result.report.safe ? 0 : 1);
+  await printAndExit(JSON.stringify(sanitizeReportForCli(result.report, showPreviews), null, 2), result.report.safe ? 0 : 1);
 }
 
 if (cmd === "wrap" || cmd === "unwrap") {

@@ -65,6 +65,7 @@ import {
 } from "./doctor.mjs";
 import { runSetupWizard } from "./setup.mjs";
 import { startUiServer } from "./ui.mjs";
+import { buildSarifLog } from "./sarif.mjs";
 
 export {
   redactText,
@@ -116,6 +117,7 @@ export {
   formatDoctorReport,
   runSetupWizard,
   startUiServer,
+  buildSarifLog,
 };
 
 /**
