@@ -442,56 +442,159 @@ function refusalError(id, kind, limit) {
   return { jsonrpc: "2.0", id, error: { code: -32005, message, data: { blockedBy: "mcp-guard", reason: kind } } };
 }
 
-function validId(id) {
-  return typeof id === "string" || typeof id === "number" ? id : null;
+const MAX_ENVELOPE_STRING = 1024;
+
+function decodeSmallJsonString(token) {
+  if (token.length > MAX_ENVELOPE_STRING) return null;
+  try {
+    const v = JSON.parse(token);
+    return typeof v === "string" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads only the JSON-RPC envelope (`id`, `method`, `params.name`) of each top-level message
+ * in one linear, non-recursive pass, without building the payload. Used for frames that are
+ * too deep to parse safely: `JSON.parse` of a 16 MiB nested array costs hundreds of MB.
+ * Tolerates invalid JSON (returns whatever envelopes it saw). Returns
+ * `{ isBatch, messages: [{ id, method, tool }] }`.
+ */
+function scanEnvelopes(raw) {
+  const s = String(raw);
+  // Only the top levels matter for the envelope (message object, its params object): deeper
+  // nesting is just counted, so a 16 MiB run of brackets costs no memory.
+  const MAX_TRACKED = 4;
+  const stack = []; // { type: "o" | "a", key, expectKey }
+  let untracked = 0;
+  const messages = [];
+  let isBatch = false;
+  let cur = null;
+  let curDepth = -1;
+
+  const assign = (value) => {
+    if (!cur) return;
+    const top = stack[stack.length - 1];
+    if (stack.length === curDepth && top?.type === "o") {
+      if (top.key === "id" && (typeof value === "string" || typeof value === "number")) cur.id = value;
+      if (top.key === "method" && typeof value === "string") cur.method = value;
+    } else if (
+      stack.length === curDepth + 1 &&
+      top?.type === "o" &&
+      stack[curDepth - 1]?.key === "params" &&
+      top.key === "name" &&
+      typeof value === "string"
+    ) {
+      cur.tool = value;
+    }
+  };
+
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === " " || c === "\t" || c === "\n" || c === "\r") continue;
+    if (c === "{" || c === "[") {
+      if (untracked > 0 || stack.length >= MAX_TRACKED) {
+        untracked++;
+        continue;
+      }
+    } else if ((c === "}" || c === "]") && untracked > 0) {
+      untracked--;
+      continue;
+    }
+    const top = untracked > 0 ? null : stack[stack.length - 1];
+    if (c === "{" || c === "[") {
+      if (stack.length === 0 && c === "[") isBatch = true;
+      stack.push({ type: c === "{" ? "o" : "a", key: null, expectKey: c === "{" });
+      if (c === "{" && stack.length === (isBatch ? 2 : 1)) {
+        cur = { id: null, method: null, tool: null };
+        messages.push(cur);
+        curDepth = stack.length;
+      }
+      continue;
+    }
+    if (c === "}" || c === "]") {
+      if (stack.length === curDepth) cur = null;
+      stack.pop();
+      continue;
+    }
+    if (c === ",") {
+      if (top?.type === "o") top.expectKey = true;
+      continue;
+    }
+    if (c === ":") {
+      if (top) top.expectKey = false;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') j += s[j] === "\\" ? 2 : 1;
+      if (top === null || j - i > MAX_ENVELOPE_STRING + 2) {
+        if (top && top.type === "o" && top.expectKey) top.key = null;
+        i = j;
+        continue; // untracked depth or too long to be an envelope field: skip without copying
+      }
+      const token = s.slice(i, j + 1);
+      i = j;
+      if (top?.type === "o" && top.expectKey) {
+        top.key = decodeSmallJsonString(token);
+      } else {
+        const v = decodeSmallJsonString(token);
+        if (v !== null) assign(v);
+      }
+      continue;
+    }
+    // number / literal
+    let j = i;
+    while (j < s.length && !",]} \t\n\r".includes(s[j])) j++;
+    if (top !== null && j - i <= 32) {
+      const token = s.slice(i, j);
+      if (/^-?\d{1,16}(?:\.\d+)?$/.test(token)) assign(Number(token));
+    }
+    i = j - 1;
+  }
+  return { isBatch, messages };
 }
 
 /**
  * Fail-closed answer for a frame mcp-guard will not inspect (too deep, or the inspection
  * itself failed). Nothing of the frame is forwarded. Whoever sent a request gets a -32005
  * error with the same id, so no call hangs: agent requests are answered to the agent, server
- * requests to the server, and a server *response* becomes an error response to the agent.
- * Notifications and frames without a usable id are dropped. Never quotes the frame.
+ * requests to the server, and a *response* becomes an error response for the side that is
+ * waiting for it (the agent's answer to a server request goes to the server as an error).
+ * Notifications and frames without a usable id are dropped. Never quotes the frame, and never
+ * parses the whole frame (see `scanEnvelopes`).
  */
 function refuseFrame(raw, direction, kind, limit) {
-  let parsed = null;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    parsed = null;
-  }
-  const messages = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+  const { isBatch, messages } = scanEnvelopes(raw);
   const repliesToClient = [];
   const repliesToUpstream = [];
   const toAgent = [];
-  let first = null;
   for (const msg of messages) {
-    if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;
-    const id = validId(msg.id);
-    const method = typeof msg.method === "string" ? msg.method : null;
-    if (!first) first = { id, method, tool: method && typeof msg.params?.name === "string" ? msg.params.name : null };
-    if (id === null) continue;
-    const reply = refusalError(id, kind, limit);
+    if (msg.id === null) continue;
+    const reply = refusalError(msg.id, kind, limit);
     if (direction === "agent->mcp") {
       // A request goes back to the agent; a response to a server request goes to the server.
-      if (method) repliesToClient.push(JSON.stringify(reply));
+      if (msg.method) repliesToClient.push(JSON.stringify(reply));
       else repliesToUpstream.push(JSON.stringify(reply));
-    } else if (method) {
+    } else if (msg.method) {
       repliesToUpstream.push(JSON.stringify(reply));
     } else {
       toAgent.push(reply);
     }
   }
+  const first = messages[0] ?? null;
   return {
     action: kind,
-    output: toAgent.length === 0 ? null : JSON.stringify(Array.isArray(parsed) ? toAgent : toAgent[0]),
+    output: toAgent.length === 0 ? null : JSON.stringify(isBatch ? toAgent : toAgent[0]),
     repliesToUpstream,
     repliesToClient,
     findings: [],
     injectionAlerts: [],
     policyRules: [],
     taintedPaths: [],
-    unparseable: parsed === null,
+    unparseable: messages.length === 0,
+    ...(isBatch ? { isBatch: true } : {}),
     id: first?.id ?? null,
     method: safeLabel(first?.method ?? null),
     tool: safeLabel(first?.tool ?? null),
@@ -803,7 +906,9 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
  * `too_deep` / `inspect_failed` (see `refuseFrame`) instead of crashing the proxy.
  */
 export function inspectFrame(raw, direction, options = {}) {
-  const limit = options.maxFrameDepth ?? DEFAULT_MAX_FRAME_DEPTH;
+  // Anything but a positive integer would silently disable the check (NaN compares false).
+  const limit =
+    Number.isInteger(options.maxFrameDepth) && options.maxFrameDepth > 0 ? options.maxFrameDepth : DEFAULT_MAX_FRAME_DEPTH;
   if (typeof raw === "string" && measureJsonDepth(raw, limit) > limit) {
     return refuseFrame(raw, direction, "too_deep", limit);
   }
@@ -1302,6 +1407,11 @@ export function runStdioProxy(command, args = [], options = {}) {
 
       for (const reply of res.repliesToClient) {
         safeWrite(output, encodeFrame(reply, framing));
+      }
+      // e.g. the agent answered a server request with a refused (too-deep) frame: the server
+      // still gets an error for its request id instead of waiting forever.
+      for (const reply of res.repliesToUpstream) {
+        safeWrite(child.stdin, encodeFrame(reply, framing));
       }
 
       if (res.output !== null) {

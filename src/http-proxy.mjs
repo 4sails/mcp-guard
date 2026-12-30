@@ -440,7 +440,7 @@ export async function startHttpProxy(options = {}) {
 
         recordAudit("mcp->agent", inspected, correlated.method, correlated.tool, latencyMs);
 
-        if (inspected.findings.length > 0 || inspected.injectionAlerts.length > 0) {
+        if (inspected.findings.length > 0 || inspected.injectionAlerts.length > 0 || isPreExecutionBlock(inspected.action)) {
           logStderr(
             `dir=mcp->agent transport=sse action=${inspected.action} scrubbed=${inspected.findings.length} injection_alerts=${inspected.injectionAlerts.length}`
           );
@@ -574,6 +574,10 @@ export async function startHttpProxy(options = {}) {
           isPreExecutionBlock(inbound.action) ||
           (inbound.output === null && inbound.repliesToClient.length > 0)
         ) {
+          // A refused agent answer to a server request: the server still gets an error for it.
+          for (const reply of inbound.repliesToUpstream) {
+            await sendUpstreamReply(targetUrl, forwardHeaders, reply);
+          }
           if (inbound.repliesToClient.length > 0) {
             const payload = inbound.isBatch
               ? `[${inbound.repliesToClient.join(",")}]`
@@ -662,7 +666,7 @@ export async function startHttpProxy(options = {}) {
 
         recordAudit("mcp->agent", outbound, correlated.method, correlated.tool, outLatencyMs);
 
-        if (outbound.findings.length > 0 || outbound.injectionAlerts.length > 0) {
+        if (outbound.findings.length > 0 || outbound.injectionAlerts.length > 0 || isPreExecutionBlock(outbound.action)) {
           logStderr(
             `dir=mcp->agent method=${sanitizeLogToken(correlated.method)} tool=${sanitizeLogToken(correlated.tool)} action=${outbound.action} scrubbed=${outbound.findings.length} injection_alerts=${outbound.injectionAlerts.length}`
           );
@@ -736,6 +740,7 @@ export async function startHttpProxy(options = {}) {
         const t1 = performance.now();
         const outbound = inspectFrame(upstreamBody, "mcp->agent", sessionCtx.inspectOpts);
         recordAudit("mcp->agent", outbound, outbound.method, outbound.tool, performance.now() - t1);
+        if (isPreExecutionBlock(outbound.action)) logStderr(`dir=mcp->agent action=${outbound.action}`);
         copySafeResponseHeaders(upstreamRes.headers, res);
         res.writeHead(upstreamRes.status);
         res.end(outbound.output ?? "");
@@ -758,6 +763,7 @@ export async function startHttpProxy(options = {}) {
           const t1 = performance.now();
           const outbound = inspectFrame(text, "mcp->agent", sessionCtx.inspectOpts);
           recordAudit("mcp->agent", outbound, outbound.method, outbound.tool, performance.now() - t1);
+          if (isPreExecutionBlock(outbound.action)) logStderr(`dir=mcp->agent action=${outbound.action}`);
           res.writeHead(upstreamRes.status);
           res.end(outbound.output ?? "");
           return;
