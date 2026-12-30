@@ -5,7 +5,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { isWrappedServer } from "./wrap.mjs";
+import { isWrappedServer, listServerMaps } from "./wrap.mjs";
+import { parseJsonc } from "./jsonc.mjs";
 import { loadPolicyFile } from "./policy.mjs";
 
 const ENV_PLACEHOLDER_RE = /^\$\{[^}]+\}$/;
@@ -22,16 +23,26 @@ function getClaudeDesktopConfigPath(homeDir, platform, env) {
   return join(xdgConfig, "Claude", "claude_desktop_config.json");
 }
 
+/**
+ * VS Code's user-level `mcp.json` (next to its `settings.json`), per platform.
+ */
+function getVsCodeUserMcpPath(homeDir, platform, env) {
+  if (platform === "darwin") {
+    return join(homeDir, "Library", "Application Support", "Code", "User", "mcp.json");
+  }
+  if (platform === "win32") {
+    const appData = env.APPDATA || join(homeDir, "AppData", "Roaming");
+    return join(appData, "Code", "User", "mcp.json");
+  }
+  const xdgConfig = env.XDG_CONFIG_HOME || join(homeDir, ".config");
+  return join(xdgConfig, "Code", "User", "mcp.json");
+}
+
 function fileHasMcpServersKey(filePath) {
   try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
-    return Boolean(
-      parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        ((parsed.mcpServers && typeof parsed.mcpServers === "object" && !Array.isArray(parsed.mcpServers)) ||
-          (parsed.servers && typeof parsed.servers === "object" && !Array.isArray(parsed.servers)))
-    );
+    // ~/.claude.json holds much more than MCP servers; only list it when it has some, either
+    // top-level (user scope) or under `projects[*].mcpServers` (local scope).
+    return listServerMaps(parseJsonc(readFileSync(filePath, "utf8")).value).length > 0;
   } catch {
     return false;
   }
@@ -57,6 +68,7 @@ export function discoverMcpConfigs(options = {}) {
     { client: "Cursor", scope: "global", path: resolve(homeDir, ".cursor", "mcp.json") },
     { client: "Claude Desktop", scope: "global", path: resolve(getClaudeDesktopConfigPath(homeDir, platform, env)) },
     { client: "Claude Code", scope: "global", path: resolve(homeDir, ".claude.json"), requireMcpKey: true },
+    { client: "VS Code", scope: "global", path: resolve(getVsCodeUserMcpPath(homeDir, platform, env)) },
     { client: "Windsurf", scope: "global", path: resolve(homeDir, ".codeium", "windsurf", "mcp_config.json") },
   ];
 
@@ -84,57 +96,39 @@ export function discoverMcpConfigs(options = {}) {
   return results;
 }
 
+function emptyInspection(entry, valid, error) {
+  return {
+    ...entry,
+    valid,
+    error,
+    serversKey: null,
+    hasComments: false,
+    totalServers: 0,
+    wrapped: [],
+    unwrapped: [],
+    remote: [],
+    plaintextEnvVars: [],
+  };
+}
+
 function inspectMcpConfigFile(entry) {
   let parsed;
+  let hasComments = false;
   try {
-    parsed = JSON.parse(readFileSync(entry.path, "utf8"));
+    ({ value: parsed, hasComments } = parseJsonc(readFileSync(entry.path, "utf8")));
   } catch (err) {
-    return {
-      ...entry,
-      valid: false,
-      error: `Invalid JSON: ${err?.message || err}`,
-      serversKey: null,
-      totalServers: 0,
-      wrapped: [],
-      unwrapped: [],
-      remote: [],
-      plaintextEnvVars: [],
-    };
+    // Position-only message (jsonc.mjs): file text around the error may contain a secret.
+    const msg = err instanceof SyntaxError ? err.message : `Invalid JSON: could not read the file (${err?.code || "error"})`;
+    return emptyInspection(entry, false, msg);
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return {
-      ...entry,
-      valid: false,
-      error: "Root must be a JSON object.",
-      serversKey: null,
-      totalServers: 0,
-      wrapped: [],
-      unwrapped: [],
-      remote: [],
-      plaintextEnvVars: [],
-    };
+    return emptyInspection(entry, false, "Root must be a JSON object.");
   }
 
-  let serversKey = null;
-  if (parsed.mcpServers && typeof parsed.mcpServers === "object" && !Array.isArray(parsed.mcpServers)) {
-    serversKey = "mcpServers";
-  } else if (parsed.servers && typeof parsed.servers === "object" && !Array.isArray(parsed.servers)) {
-    serversKey = "servers";
-  }
-
-  if (!serversKey) {
-    return {
-      ...entry,
-      valid: true,
-      error: null,
-      serversKey: null,
-      totalServers: 0,
-      wrapped: [],
-      unwrapped: [],
-      remote: [],
-      plaintextEnvVars: [],
-    };
+  const maps = listServerMaps(parsed);
+  if (maps.length === 0) {
+    return { ...emptyInspection(entry, true, null), hasComments };
   }
 
   const wrapped = [];
@@ -142,33 +136,38 @@ function inspectMcpConfigFile(entry) {
   const remote = [];
   const plaintextEnvVars = [];
 
-  for (const [name, server] of Object.entries(parsed[serversKey])) {
-    if (!server || typeof server !== "object") continue;
+  for (const map of maps) {
+    for (const [rawName, server] of Object.entries(map.servers)) {
+      if (!server || typeof server !== "object") continue;
+      const name = map.project === null ? rawName : `${rawName} (project ${map.project})`;
 
-    if (server.env && typeof server.env === "object" && !Array.isArray(server.env)) {
-      for (const [envKey, envVal] of Object.entries(server.env)) {
-        if (typeof envVal === "string" && envVal.length > 0 && !ENV_PLACEHOLDER_RE.test(envVal.trim())) {
-          plaintextEnvVars.push(`${name}.${envKey}`);
+      if (server.env && typeof server.env === "object" && !Array.isArray(server.env)) {
+        for (const [envKey, envVal] of Object.entries(server.env)) {
+          if (typeof envVal === "string" && envVal.length > 0 && !ENV_PLACEHOLDER_RE.test(envVal.trim())) {
+            plaintextEnvVars.push(`${name}.${envKey}`);
+          }
         }
       }
-    }
 
-    if (typeof server.command === "string") {
-      if (isWrappedServer(server)) {
-        wrapped.push(name);
-      } else {
-        unwrapped.push(name);
+      if (typeof server.command === "string") {
+        if (isWrappedServer(server)) {
+          wrapped.push(name);
+        } else {
+          unwrapped.push(name);
+        }
+      } else if (typeof server.url === "string") {
+        remote.push(name);
       }
-    } else if (typeof server.url === "string") {
-      remote.push(name);
     }
   }
 
+  const first = maps[0].path;
   return {
     ...entry,
     valid: true,
     error: null,
-    serversKey,
+    serversKey: first[first.length - 1],
+    hasComments,
     totalServers: wrapped.length + unwrapped.length + remote.length,
     wrapped,
     unwrapped,

@@ -411,6 +411,13 @@ export interface UnwrapConfigResult {
 export interface ApplyWrapOptions extends WrapConfigOptions {
   apply?: boolean;
   maskSecrets?: boolean;
+  /**
+   * When a file has comments that cannot be kept, rewrite it without them instead of
+   * refusing (`code === "JSONC_COMMENTS_WOULD_BE_LOST"`). Default `false`.
+   */
+  force?: boolean;
+  /** Try to keep comments by editing values in place. Default `true`. */
+  preserveComments?: boolean;
 }
 
 export interface ApplyWrapResult {
@@ -425,6 +432,12 @@ export interface ApplyWrapResult {
   applied: boolean;
   backupPath: string | null;
   diff: string;
+  /** The file had `//` or block comments (it is read as JSONC). */
+  hasComments: boolean;
+  /** `true` every comment kept, `false` some would be / were dropped (`force`), `null` not applicable. */
+  commentsPreserved: boolean | null;
+  /** How many comments would be / were removed (0 when all are kept). */
+  commentsLost: number;
 }
 
 export interface SpawnSpec {
@@ -619,6 +632,7 @@ export interface DoctorConfigInspection extends DiscoveredMcpConfig {
   valid: boolean;
   error: string | null;
   serversKey: "mcpServers" | "servers" | null;
+  hasComments: boolean;
   totalServers: number;
   wrapped: string[];
   unwrapped: string[];
@@ -673,6 +687,8 @@ export interface SetupWizardResult {
     backupPath: string | null;
     wrapped: string[];
   }>;
+  /** Configs that could not be previewed or written; the others were still processed. */
+  failedFiles: Array<{ path: string; error: string }>;
   applied: boolean;
 }
 
