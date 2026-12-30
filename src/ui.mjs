@@ -5,7 +5,7 @@
  * and API requests a same-origin (or absent) `Origin`; see `origin-guard.mjs`.
  */
 import { createServer } from "node:http";
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { runDoctor } from "./doctor.mjs";
 import { summarizeAuditLog } from "./audit.mjs";
 import {
@@ -20,6 +20,9 @@ import { redactPayload } from "./redact.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import { detectPromptInjection, taintUntrustedPayload } from "./injection.mjs";
 import { createRequestGuard, formatHostForUrl } from "./origin-guard.mjs";
+
+// Read once so the dashboard never shows a stale hard-coded version.
+const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 const MAX_API_BODY_BYTES = 1024 * 1024; // 1 MiB cap for local UI POST endpoints
 const MAX_AUDIT_READ_BYTES = 10 * 1024 * 1024; // 10 MiB tail cap for audit log reads
@@ -416,7 +419,7 @@ loadAudit();
 `;
 
 function renderDashboardHtml(meta) {
-  const safeVersion = escapeHtml(String(meta.version || "1.1.1").replace(/[^0-9A-Za-z._-]/g, ""));
+  const safeVersion = escapeHtml(String(meta.version || PKG_VERSION).replace(/[^0-9A-Za-z._-]/g, ""));
   const safeHost = escapeHtml(meta.host || "127.0.0.1");
   const hostPillClass = isLoopbackHost(meta.host) ? "pill-ok" : "pill-warn";
   const hostPillLabel = isLoopbackHost(meta.host)
@@ -546,7 +549,7 @@ export async function startUiServer(options = {}) {
     homeDir,
     platform,
     env,
-    version = "1.1.1",
+    version = PKG_VERSION,
     stderr = process.stderr,
     allowedHosts = [],
   } = options;

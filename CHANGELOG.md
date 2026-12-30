@@ -6,35 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-- **`mcp-guard setup` could change MCP configs without consent (`src/setup.mjs`):** at end of input the prompter returned an empty answer that the `[Y/n]` apply prompt took as "yes", so `mcp-guard setup </dev/null` and `printf '\nn\n' | mcp-guard setup` wrapped every detected config and printed "All set!". Now setup refuses to run when stdin is not a terminal (exit code 2, nothing written) unless `--yes` is passed; end of input at any prompt counts as No; and the closing message says "No changes were made" whenever nothing was written.
+## [1.2.0] - 2026-12-30
 
-### Added
-- **`mcp-guard setup --yes` (`-y`):** non-interactive setup that applies the wrap with safe defaults (no allowlisted domains, no starter policy) and `.bak` backups. `runSetupWizard()` accepts `assumeYes` and `interactive` options.
+Launch-readiness release: consent-safe `setup`, file-safe `wrap`, DNS-rebinding protection for `ui` and `http-proxy`, JSONC configs and complete client discovery, and outbound secrets blocked instead of silently rewritten (#60–#64).
 
 ### Security
 - **`wrap --apply` / `unwrap --apply` made protected configs world-readable (`src/wrap.mjs`):** the atomic temp-file-and-rename write created the new file with the default umask, so a `chmod 600` config, often holding API keys in `env`, came back `644`. The temp file and the `.bak` backup now get the original's permission bits (set with `fchmod`, so the umask cannot widen them) and, where the OS allows, its owner.
-
-### Fixed
-- **`wrap --apply` / `unwrap --apply` replaced a symlinked config with a regular file (`src/wrap.mjs`):** the symlink is now resolved with `realpathSync` and the real file is updated in place, so dotfile-managed configs stay linked. The `.bak` is created exclusively from the exact bytes that were parsed, and a dangling `.bak` symlink is skipped (a fresh timestamped name is used). The real path written is printed, and a symlinked config whose target is outside the project (for project configs) or the user's home is refused unless `--follow-links` is passed, so a cloned repository cannot make `wrap` rewrite a file elsewhere.
-
-### Security
 - **`mcp-guard ui` and `mcp-guard http-proxy` answered DNS-rebinding and cross-origin requests (`src/origin-guard.mjs`, `src/ui.mjs`, `src/http-proxy.mjs`):** `curl -H 'Host: evil.example:8788' http://127.0.0.1:8788/api/doctor` returned 200 with local config paths, cross-origin POSTs to the dashboard API were accepted, and the HTTP proxy lacked the `Origin` validation the MCP Streamable HTTP transport requires. Both servers now refuse (`403`) a `Host` that is not a loopback name (with the bound port on loopback binds), and the proxy refuses any present `Origin` other than its own or one listed with `--allow-origin` (other local pages such as `http://localhost:3000` are refused too; MCP Inspector in browser mode needs `--allow-origin http://localhost:6274`). The proxy also no longer forwards the client's `Cookie` header upstream unless `--forward-cookies` is passed. The dashboard API accepts only same-origin or no-`Origin` requests, rejects `Sec-Fetch-Site: cross-site`, and requires `Content-Type: application/json` on POST. Refused requests never reach the upstream.
-
-### Added
-- **`--allow-host` (`ui`, `http-proxy`), `--allow-origin` and `--forward-cookies` (`http-proxy`):** extra host names (any port), exact browser origins to accept, and opting back into cookie forwarding; also `allowedHosts` / `allowedOrigins` / `forwardCookies` options on `startUiServer()` / `startHttpProxy()`.
-
-### Fixed
-- **IPv6 bind URLs:** `ui` and `http-proxy` now print `http://[::1]:<port>` instead of an invalid `http://::1:<port>`.
-
-- **`wrap --auto` aborted on a VS Code `.vscode/mcp.json` with comments and skipped every later config (`src/jsonc.mjs`, `src/wrap.mjs`, `bin/mcp-guard.mjs`):** configs are now read as JSONC (`//` and `/* */` comments, trailing commas). Files with comments are written by editing only the changed `command`/`args` values in place, so comments and layout survive; the edited text is re-parsed and must equal the intended config, otherwise the file is left untouched unless `--force` is given. With `--auto`, each file that fails is reported, the remaining files are still processed, and the exit code is `2`.
-- **`setup` silently left out configs it could not parse (`src/setup.mjs`):** they are now listed as `SKIPPED` with the reason, and a failure on one file no longer stops the others.
-- **Config parse errors could echo file text (`src/jsonc.mjs`, `src/doctor.mjs`, `src/wrap.mjs`):** `JSON.parse` messages quote the text around the error, which in an MCP config can be part of an API key. `doctor`, `setup` and `wrap` now report `Invalid JSON at line L, column C` only. Empty-element commas such as `{,}` and `[1,,]` are rejected instead of accepted.
-- **A server named `__proto__` vanished on `wrap`/`unwrap` (`src/wrap.mjs`):** server maps are built with own-property definitions, so no name can change an object's prototype.
-- **Discovery missed Claude Code's per-project servers and VS Code's user-level config (`src/doctor.mjs`, `src/wrap.mjs`):** `doctor`, `setup` and `wrap --auto` now see `projects["<path>"].mcpServers` in `~/.claude.json` (where `claude mcp add` writes by default) and VS Code's user `mcp.json` (`~/.config/Code/User/`, `~/Library/Application Support/Code/User/`, `%APPDATA%\Code\User\`).
-
-### Added
-- **`wrap --force` / `unwrap --force`:** rewrite a commented config without its comments when they cannot be kept. `applyMcpConfigTransform()` results carry `hasComments` and `commentsPreserved`; `runSetupWizard()` results carry `failedFiles`.
 
 ### Changed
 - **Outbound tool calls carrying secrets are now blocked instead of silently rewritten (`src/proxy.mjs`, `src/http-proxy.mjs`):** before, `write_file {content: "OPENAI_API_KEY=sk-proj-…"}` through a filesystem server "succeeded" but the file on disk got `[REDACTED:OPENAI_API_KEY]`. Now an outbound `tools/call` whose arguments contain a detected secret, or an mcp-guard `[REDACTED:…]` placeholder the agent copied from a redacted result, is answered with JSON-RPC error `-32004` naming the rules and JSON paths (never the secret) and is not sent upstream. `tools.allowSecretFields` still exempts fields. The old behaviour is opt-in with `--rewrite-outbound-secrets` or the policy key `redaction.rewriteOutboundSecrets: true`. Inbound redaction is unchanged; other outbound messages and opt-in outbound PII are still redacted in place.
@@ -43,7 +21,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Documentation example credentials pass outbound (`src/proxy.mjs`):** AWS's published example key pair (`AKIAIOSFODNN7EXAMPLE`, `wJalrXUtnFEMI/…EXAMPLEKEY`, `je7MtGbClwBF/…EXAMPLEKEY`) and jwt.io's sample token are neither blocked nor rewritten in agent→MCP traffic (exact matches only; inbound redaction is unchanged). The `-32004` error now carries a ready-to-paste `tools.allowSecretFields` snippet for the matched fields (`error.data.allowSecretFields`), and never echoes a tool name that is itself a secret.
 
 ### Added
+- **`mcp-guard setup --yes` (`-y`):** non-interactive setup that applies the wrap with safe defaults (no allowlisted domains, no starter policy) and `.bak` backups. `runSetupWizard()` accepts `assumeYes` and `interactive` options.
+- **`--allow-host` (`ui`, `http-proxy`), `--allow-origin` and `--forward-cookies` (`http-proxy`):** extra host names (any port), exact browser origins to accept, and opting back into cookie forwarding; also `allowedHosts` / `allowedOrigins` / `forwardCookies` options on `startUiServer()` / `startHttpProxy()`.
+- **`wrap --force` / `unwrap --force`:** rewrite a commented config without its comments when they cannot be kept. `applyMcpConfigTransform()` results carry `hasComments` and `commentsPreserved`; `runSetupWizard()` results carry `failedFiles`.
 - **`--rewrite-outbound-secrets`** (`proxy`, `http-proxy`, `wrap`), **`--default-no-pii`** (`proxy`, `http-proxy`; written by `wrap`), **`--keep-pii`** (`wrap`, `setup`), `formatCodeServerNote()`, the `defaultRedactPii` inspect option, policy key **`redaction.rewriteOutboundSecrets`**, `inspectFrame` action `secret_blocked` (audited as `blocked`), and `wrapMcpConfig()` option `codeServerNoPii` / result `noPiiDefaulted`.
+
+### Fixed
+- **`mcp-guard setup` could change MCP configs without consent (`src/setup.mjs`):** at end of input the prompter returned an empty answer that the `[Y/n]` apply prompt took as "yes", so `mcp-guard setup </dev/null` and `printf '\nn\n' | mcp-guard setup` wrapped every detected config and printed "All set!". Now setup refuses to run when stdin is not a terminal (exit code 2, nothing written) unless `--yes` is passed; end of input at any prompt counts as No; and the closing message says "No changes were made" whenever nothing was written.
+- **`wrap --apply` / `unwrap --apply` replaced a symlinked config with a regular file (`src/wrap.mjs`):** the symlink is now resolved with `realpathSync` and the real file is updated in place, so dotfile-managed configs stay linked. The `.bak` is created exclusively from the exact bytes that were parsed, and a dangling `.bak` symlink is skipped (a fresh timestamped name is used). The real path written is printed, and a symlinked config whose target is outside the project (for project configs) or the user's home is refused unless `--follow-links` is passed, so a cloned repository cannot make `wrap` rewrite a file elsewhere.
+- **IPv6 bind URLs:** `ui` and `http-proxy` now print `http://[::1]:<port>` instead of an invalid `http://::1:<port>`.
+- **`wrap --auto` aborted on a VS Code `.vscode/mcp.json` with comments and skipped every later config (`src/jsonc.mjs`, `src/wrap.mjs`, `bin/mcp-guard.mjs`):** configs are now read as JSONC (`//` and `/* */` comments, trailing commas). Files with comments are written by editing only the changed `command`/`args` values in place, so comments and layout survive; the edited text is re-parsed and must equal the intended config, otherwise the file is left untouched unless `--force` is given. With `--auto`, each file that fails is reported, the remaining files are still processed, and the exit code is `2`.
+- **`setup` silently left out configs it could not parse (`src/setup.mjs`):** they are now listed as `SKIPPED` with the reason, and a failure on one file no longer stops the others.
+- **Config parse errors could echo file text (`src/jsonc.mjs`, `src/doctor.mjs`, `src/wrap.mjs`):** `JSON.parse` messages quote the text around the error, which in an MCP config can be part of an API key. `doctor`, `setup` and `wrap` now report `Invalid JSON at line L, column C` only. Empty-element commas such as `{,}` and `[1,,]` are rejected instead of accepted.
+- **A server named `__proto__` vanished on `wrap`/`unwrap` (`src/wrap.mjs`):** server maps are built with own-property definitions, so no name can change an object's prototype.
+- **Discovery missed Claude Code's per-project servers and VS Code's user-level config (`src/doctor.mjs`, `src/wrap.mjs`):** `doctor`, `setup` and `wrap --auto` now see `projects["<path>"].mcpServers` in `~/.claude.json` (where `claude mcp add` writes by default) and VS Code's user `mcp.json` (`~/.config/Code/User/`, `~/Library/Application Support/Code/User/`, `%APPDATA%\Code\User\`).
 
 ## [1.1.2] - 2026-12-30
 
