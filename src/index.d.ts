@@ -241,6 +241,16 @@ export interface GuardPolicy {
   };
   redaction: PolicyRedactionConfig;
   injection: PolicyInjectionConfig;
+  toolPinning?: PolicyToolPinningConfig;
+}
+
+export interface PolicyToolPinningConfig {
+  lockfile?: string;
+  serverId?: string;
+  mode?: "block" | "warn";
+  firstUse?: "trust" | "block";
+  poisoning?: "block" | "warn" | "off";
+  maxToolsPerList?: number;
 }
 
 export type PolicyPreset = "default" | "github" | "jira" | "slack" | "strict";
@@ -250,6 +260,7 @@ export interface RawGuardPolicy {
   tools?: PolicyToolsConfig;
   redaction?: RawPolicyRedactionConfig;
   injection?: PolicyInjectionConfig;
+  toolPinning?: PolicyToolPinningConfig;
 }
 
 export interface PolicyDecision {
@@ -267,6 +278,10 @@ export interface InspectFrameOptions {
   defaultRedactPii?: boolean;
   /** Frames nested deeper than this are refused (JSON-RPC -32005), never walked. Default 256. */
   maxFrameDepth?: number;
+  /** Tool pinning guard (`createToolPinGuard`); proxies build one from `toolPinning`. */
+  toolGuard?: ToolPinGuard | null;
+  /** Tool pinning settings for `runStdioProxy` / `startHttpProxy` (`lockfile` enables it). */
+  toolPinning?: (PolicyToolPinningConfig & { lockfile: string }) | null;
   redactOutboundPii?: boolean;
   /**
    * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
@@ -429,6 +444,8 @@ export interface WrapConfigOptions {
    * this off). Default `true`.
    */
   codeServerNoPii?: boolean;
+  /** Add `--lockfile <path> --server-id <server name>` to every wrapped server (tool pinning). */
+  lockfile?: string | null;
 }
 
 export interface UnwrapConfigOptions {
@@ -800,3 +817,120 @@ export declare function guardMcpResponse<T = unknown>(
   payload: T,
   options?: GuardMcpOptions
 ): GuardMcpResult<T>;
+
+// ---------------------------------------------------------------- tool pinning (#38)
+
+export interface ToolPinHashes {
+  description: string;
+  inputSchema: string;
+  /** Every other field of the tool object (title, annotations, outputSchema, _meta, icons, unknown fields). */
+  extra: string;
+}
+
+export interface ToolPinEvent {
+  ruleId:
+    | "TOOL_DRIFT_DETECTED"
+    | "TOOL_UNPINNED"
+    | "TOOL_POISONING_SUSPECTED"
+    | "TOOL_CROSS_REFERENCE_NOTED"
+    | "TOOL_DUPLICATE_CONFLICT"
+    | "TOOL_MALFORMED"
+    | "TOOL_PIN_WRITE_FAILED"
+    | "TOOL_PIN_NEW_SERVER"
+    | "TOOL_LIST_TOO_LARGE";
+  serverId: string;
+  tool: string | null;
+  fields?: Array<keyof ToolPinHashes>;
+  findings?: string[];
+  error?: string;
+  /** Tool count, for TOOL_LIST_TOO_LARGE. */
+  count?: number;
+}
+
+export interface ToolPinOptions {
+  /** Path of the lockfile (`mcp-guard.lock.json`); created with mode 0600 on first pin. */
+  lockfile: string;
+  /** Stable identity of the upstream server, from local config (see `defaultServerId`). */
+  serverId: string;
+  /** `block` (default): strip and refuse changed/unpinned tools. `warn`: report only. */
+  mode?: "block" | "warn";
+  /** `trust` (default): pin a server's clean tools on its first complete tools/list. */
+  firstUse?: "trust" | "block";
+  /** What to do with unpinned tools whose descriptions look poisoned. Default `block`. */
+  poisoning?: "block" | "warn" | "off";
+  log?: (event: ToolPinEvent) => void;
+  /** First use ends after this many tools/list pages (default 20). */
+  firstUseMaxPages?: number;
+  /** First use ends this long after the first tools/list page (default 60 000 ms). */
+  firstUseWindowMs?: number;
+  /**
+   * A tools/list response with more tools is refused (TOOL_LIST_TOO_LARGE). Default 1000; a
+   * value that is not an integer >= 1 (NaN, Infinity, 0) falls back to the default.
+   */
+  maxToolsPerList?: number;
+  /** Clock, for tests. */
+  now?: () => number;
+}
+
+/** One session's view of a tool-pin guard (pins and refusals are shared across sessions). */
+export interface ToolPinSession {
+  serverId: string;
+  lockfile: string;
+  /**
+   * Reviews a tool list. `pin: false` (a response that matches no pending tools/list) runs every
+   * check and strips the same tools but never pins and never advances first use.
+   */
+  reviewToolsList<T>(message: T, options?: { pin?: boolean }): { message: T; rules: string[] };
+  /** `TOOL_NAME_INVALID` for a non-string name. */
+  checkCall(name: unknown): { ruleId: string; reason: string } | null;
+  /** Ends the first-use window (called on notifications/tools/list_changed). */
+  noteListChanged(): void;
+  /** Records a pending tools/list request id (agent -> server). */
+  noteListRequest(id: unknown): void;
+  /**
+   * True once when `id` answers exactly one pending tools/list request; numeric strings in
+   * JSON-number form match the number ("5" answers 5). Only a matched list may pin.
+   */
+  takeListResponse(id: unknown): boolean;
+}
+
+export interface ToolPinGuard extends ToolPinSession {
+  /** A new session view: its own pending ids, first-use window and warn-mode approvals. */
+  forSession(): ToolPinSession;
+}
+
+export interface ToolPoisoningFinding {
+  ruleId:
+    | "INVISIBLE_UNICODE"
+    | "HIDDEN_INSTRUCTION_TAG"
+    | "INSTRUCTION_OVERRIDE"
+    | "CONCEAL_FROM_USER"
+    | "EXFIL_URL"
+    | "SENSITIVE_FILE"
+    | "CROSS_TOOL_REFERENCE"
+    | "NON_STRING_TEXT"
+    | "OVERSIZED_TEXT"
+    | "INVALID_TOOL_NAME";
+  field: string;
+  /** `false` for report-only findings (CROSS_TOOL_REFERENCE): they never block pinning. */
+  blocking: boolean;
+}
+
+export interface McpGuardLockfile {
+  version: 1;
+  /** 64 hex characters; keys the default server ids (HMAC). Created on first use. */
+  salt?: string;
+  servers: Record<string, { pinnedAt: string; tools: Record<string, ToolPinHashes> }>;
+}
+
+export declare function createToolPinGuard(options: ToolPinOptions): ToolPinGuard;
+export declare function hashToolDefinition(tool: unknown): ToolPinHashes;
+export declare function scanToolDescription(tool: unknown, allToolNames?: string[]): ToolPoisoningFinding[];
+export declare function loadLockfile(path: string): McpGuardLockfile;
+/** Throws without the lockfile salt (64 hex characters, see `ensureLockfileSalt`). */
+export declare function defaultServerId(
+  source: { command?: string; args?: string[]; url?: string },
+  options: { salt: string }
+): string;
+/** Returns the lockfile's salt, creating it (and the lockfile) when missing. */
+export declare function ensureLockfileSalt(path: string): string;

@@ -21,6 +21,7 @@ import {
   openSafeAuditLogger,
   createAuditRecorder,
   sanitizeLogToken,
+  buildToolGuard,
 } from "./proxy-core.mjs";
 import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError, measureJsonDepth } from "./limits.mjs";
 
@@ -626,7 +627,61 @@ function shouldRehydrateOutbound(parsed, rehydrateOutboundPii) {
   return false;
 }
 
+/**
+ * Tool pinning (`options.toolGuard`, see tool-pin.mjs) wraps the normal inspection: calls to
+ * stripped or unpinned tools are refused first, and `tools/list` responses are filtered on the
+ * raw definitions, before redaction or taint markers change the text that was pinned.
+ */
 function inspectSingleJsonRpcMessage(parsed, direction, options) {
+  const guard = options.toolGuard;
+  if (!guard || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return inspectSingleJsonRpcMessageInner(parsed, direction, options);
+  }
+  if (direction === "mcp->agent" && parsed.method === "notifications/tools/list_changed") {
+    // Tools added after this are "new", never first use (first-use trust ends here).
+    guard.noteListChanged?.();
+  }
+  if (direction === "agent->mcp" && typeof parsed.method === "string" && parsed.method.trim().toLowerCase() === "tools/list") {
+    guard.noteListRequest?.(parsed.id);
+  }
+  if (direction === "agent->mcp" && isToolsCallMethod(parsed.method)) {
+    // A non-string name is refused too: never forwarded past the guard (TOOL_NAME_INVALID).
+    const denial = guard.checkCall(parsed.params?.name);
+    if (denial) {
+      const hasId = parsed.id !== undefined && parsed.id !== null;
+      return {
+        action: "policy_denied",
+        message: null,
+        replyToUpstream: null,
+        replyToClient: hasId
+          ? buildPolicyDeniedError(
+              parsed.id,
+              typeof parsed.params?.name === "string" ? safeLabel(parsed.params.name) : null,
+              denial.ruleId,
+              safeLabel(denial.reason)
+            )
+          : null,
+        findings: [],
+        injectionAlerts: [],
+        policyRules: [denial.ruleId],
+        taintedPaths: [],
+      };
+    }
+  }
+  // Every response carrying result.tools is reviewed: clients match response ids loosely (the
+  // TS SDK by Number(id)), so a server can answer a tools/list with an id the proxy did not
+  // expect and still have the client show the list. Only an answer that matches exactly one
+  // pending tools/list may pin (first use); any other is reviewed with pinning off.
+  if (direction === "mcp->agent" && Array.isArray(parsed.result?.tools)) {
+    const matched = typeof guard.takeListResponse === "function" ? guard.takeListResponse(parsed.id) === true : true;
+    const reviewed = guard.reviewToolsList(parsed, { pin: matched });
+    const res = inspectSingleJsonRpcMessageInner(reviewed.message, direction, options);
+    return { ...res, policyRules: [...res.policyRules, ...reviewed.rules] };
+  }
+  return inspectSingleJsonRpcMessageInner(parsed, direction, options);
+}
+
+function inspectSingleJsonRpcMessageInner(parsed, direction, options) {
   const {
     redactPii = true,
     redactOutboundPii = false,
@@ -1275,7 +1330,10 @@ export function runStdioProxy(command, args = [], options = {}) {
     forwardSignals = true,
   } = options;
 
-  const inspectOpts = resolveInspectOptions(options);
+  // Function declarations below (logAudit) are hoisted, so the guard can log through them.
+  const toolGuard =
+    options.toolGuard ?? buildToolGuard(options.toolPinning, { command, args }, (line) => logAudit(line));
+  const inspectOpts = resolveInspectOptions({ ...options, toolGuard });
 
   function logAudit(line) {
     safeWrite(stderr, `[mcp-guard] ${line}\n`);

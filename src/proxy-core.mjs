@@ -3,6 +3,7 @@
  * Centralizes option normalization, audit recording, sanitized telemetry, pending-call correlation,
  * and bounded per-session PII vault isolation (LRU + TTL).
  */
+import { createToolPinGuard, defaultServerId, ensureLockfileSalt } from "./tool-pin.mjs";
 import { buildAuditEntry, createAuditLogger } from "./audit.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 
@@ -83,6 +84,7 @@ export function resolveInspectOptions(options = {}, overrides = {}) {
     options.rewriteOutboundSecrets ?? policy?.redaction?.rewriteOutboundSecrets ?? false;
 
   return {
+    toolGuard: options.toolGuard ?? null,
     rewriteOutboundSecrets,
     redactPii,
     redactOutboundPii,
@@ -247,4 +249,39 @@ export function createAuditRecorder(auditLogger, onAuditEntry) {
     if (auditLogger) auditLogger.write(entry);
     if (onAuditEntry) onAuditEntry(entry);
   };
+}
+
+/** One stderr line per tool-pinning event: rule ids, server id and tool name only. */
+export function formatToolPinEvent(event) {
+  const parts = [
+    `tool_pin=${sanitizeLogToken(event.ruleId)}`,
+    `server=${sanitizeLogToken(event.serverId)}`,
+    event.tool ? `tool=${sanitizeLogToken(event.tool)}` : null,
+    event.fields ? `fields=${event.fields.map(sanitizeLogToken).join(",")}` : null,
+    event.findings ? `findings=${event.findings.map(sanitizeLogToken).join(",")}` : null,
+    event.error ? `error=${sanitizeLogToken(event.error)}` : null,
+    typeof event.count === "number" ? `count=${event.count}` : null,
+  ].filter(Boolean);
+  return parts.join(" ");
+}
+
+/**
+ * Builds the tool-pinning guard for a proxy from `toolPinning` settings, or returns `null`
+ * when pinning is off (no lockfile). The server id defaults to one derived from the local
+ * command line or URL (`source`), never from what the server says about itself.
+ * Throws when the lockfile cannot be read.
+ */
+export function buildToolGuard(toolPinning, source, logLine) {
+  if (!toolPinning || !toolPinning.lockfile) return null;
+  // The default id is keyed with the lockfile's salt (created on first use).
+  const serverId = toolPinning.serverId ?? defaultServerId(source, { salt: ensureLockfileSalt(toolPinning.lockfile) });
+  return createToolPinGuard({
+    lockfile: toolPinning.lockfile,
+    serverId,
+    maxToolsPerList: toolPinning.maxToolsPerList,
+    mode: toolPinning.mode ?? "block",
+    firstUse: toolPinning.firstUse ?? "trust",
+    poisoning: toolPinning.poisoning ?? "block",
+    log: (event) => logLine(formatToolPinEvent(event)),
+  });
 }

@@ -20,6 +20,7 @@ import {
   openSafeAuditLogger,
   createAuditRecorder,
   sanitizeLogToken,
+  buildToolGuard,
 } from "./proxy-core.mjs";
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -173,7 +174,8 @@ function validateUpstreamUrl(rawUrl) {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid upstream URL: "${rawUrl}"`);
+    // Not echoed: an upstream URL's path or query can carry an API key.
+    throw new Error("Invalid upstream URL (it could not be parsed).");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported upstream protocol "${parsed.protocol}". Expected http: or https:.`);
@@ -310,8 +312,26 @@ export async function startHttpProxy(options = {}) {
   const forwardCookies = options.forwardCookies === true;
   const refusedReasons = new Set();
 
-  const baseInspectOpts = resolveInspectOptions(options, { pseudonymizer: null });
+  const toolGuard =
+    options.toolGuard ??
+    // The full URL goes in; defaultServerId keeps only the origin and hashes the path + query.
+    buildToolGuard(options.toolPinning, { url: upstreamBase.href }, (line) => logStderr(line));
+  const baseInspectOpts = resolveInspectOptions({ ...options, toolGuard }, { pseudonymizer: null });
   const explicitPseudonymizer = options.pseudonymizer ?? null;
+  // Tool pinning per session: each Mcp-Session-Id gets its own pending tools/list ids and
+  // first-use window (SDK clients all start at the same ids, so one shared set lets one
+  // session's answer match another's request). Pins and refusals stay shared. Requests without
+  // a session id share the base guard, so a refusal still holds across their requests.
+  const sessionToolGuards = new WeakMap();
+  function toolGuardFor(session) {
+    if (!toolGuard || typeof toolGuard.forSession !== "function" || !session) return toolGuard;
+    let g = sessionToolGuards.get(session);
+    if (!g) {
+      g = toolGuard.forSession();
+      sessionToolGuards.set(session, g);
+    }
+    return g;
+  }
 
   function logStderr(msg) {
     if (stderr && !stderr.destroyed && stderr.writable) {
@@ -345,6 +365,7 @@ export async function startHttpProxy(options = {}) {
         inspectOpts: {
           ...baseInspectOpts,
           pseudonymizer,
+          toolGuard: toolGuardFor(session),
         },
       };
     }
@@ -512,7 +533,8 @@ export async function startHttpProxy(options = {}) {
     if (req.method === "GET" && reqUrl === "/_mcp-guard/health") {
       const body = JSON.stringify({
         status: "ok",
-        upstream: `${upstreamBase.origin}${upstreamBase.pathname}`,
+        // Origin only: an upstream path or query can carry an API key.
+        upstream: upstreamBase.origin,
       });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(body);
@@ -820,7 +842,7 @@ export async function startHttpProxy(options = {}) {
   const addr = server.address();
   actualPort = typeof addr === "object" && addr ? addr.port : port;
   const url = `http://${formatHostForUrl(host)}:${actualPort}`;
-  logStderr(`listening=${url} upstream=${upstreamBase.origin}${upstreamBase.pathname}`);
+  logStderr(`listening=${url} upstream=${upstreamBase.origin} (path not logged)`);
 
   let closePromise = null;
 

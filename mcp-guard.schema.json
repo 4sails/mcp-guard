@@ -169,6 +169,47 @@
           "description": "Minimum alert severity reported by the prompt-injection tripwire."
         }
       }
+    },
+    "toolPinning": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pin each tool's description, input schema and annotations; strip and refuse tools that change (rug pulls), are unknown, or look poisoned.",
+      "properties": {
+        "lockfile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Lockfile path (relative paths are resolved against this policy file's folder). Enables pinning."
+        },
+        "serverId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identity of the upstream server in the lockfile. Default: derived from the upstream command or URL."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["block", "warn"],
+          "default": "block",
+          "description": "block: strip changed/unpinned tools from tools/list and refuse their calls. warn: report only."
+        },
+        "firstUse": {
+          "type": "string",
+          "enum": ["trust", "block"],
+          "default": "trust",
+          "description": "trust: pin a server's clean tools on its first complete tools/list. block: pin nothing until `mcp-guard lock`."
+        },
+        "poisoning": {
+          "type": "string",
+          "enum": ["block", "warn", "off"],
+          "default": "block",
+          "description": "What to do with unpinned tools whose descriptions look poisoned (hidden instructions, invisible Unicode, exfil URLs, ...). They are never pinned automatically."
+        },
+        "maxToolsPerList": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "A tools/list response with more tools than this is refused (TOOL_LIST_TOO_LARGE)."
+        }
+      }
     }
   }
 }

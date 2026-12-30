@@ -229,6 +229,7 @@ export function wrapMcpConfig(config, options = {}) {
     proxyFlags = [],
     servers = null,
     codeServerNoPii = true,
+    lockfile = null,
   } = options;
 
   const piiChosen = proxyFlags.some((f) => PII_CHOICE_FLAGS.has(f));
@@ -249,6 +250,11 @@ export function wrapMcpConfig(config, options = {}) {
     }
     const origArgs = Array.isArray(entry.args) ? entry.args : [];
     const entryFlags = [...proxyFlags];
+    if (lockfile) {
+      // Pin under the server's config name: stable across command-line tweaks, unlike the
+      // default id derived from the command, and never taken from the server itself.
+      entryFlags.push("--lockfile", lockfile, "--server-id", label);
+    }
     if (codeServerNoPii && !piiChosen && isCodeServer(entry)) {
       // Not `--no-pii`: that flag would beat a policy's `redaction.redactPii: true`.
       entryFlags.push("--default-no-pii");

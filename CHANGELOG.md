@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Tool pinning and tool-poisoning rules (#38; `src/tool-pin.mjs`, `src/tool-lock.mjs`, `docs/tool-pinning.md`):** `proxy` / `http-proxy --lockfile <path>` (or policy `toolPinning`) pins a SHA-256 of each tool's description, input schema and title/annotations/output schema per server. A tool that changed (rug pull), was never pinned, or whose description looks poisoned (hidden instruction tags, invisible Unicode, "ignore previous instructions", "do not tell the user", cross-tool directives, exfiltration URLs, sensitive file paths) is stripped from `tools/list` and its calls refused with `-32002` (`TOOL_DRIFT_DETECTED`, `TOOL_UNPINNED`, `TOOL_POISONING_SUSPECTED`), or only reported with `--pin-mode warn`. First use pins a server's clean tools automatically (`--pin-first-use block` to require approval), and never pins a flagged tool. New `mcp-guard lock` command pins (`--update` re-approves, `--forget` drops a server); `wrap --lockfile` pins every wrapped server under its config name.
+  - The whole tool object is pinned, and every string and property name in it is scanned (all rules linear; texts over 64 KiB flagged).
+  - HTTP server ids keep only the origin and a keyed hash (HMAC, random per-lockfile salt) of the path and query, with no URL path in the lockfile or logs. First-use trust of a new id is announced on stderr (`TOOL_PIN_NEW_SERVER`).
+  - Tool names are scanned and must be 1-128 visible characters without whitespace or `< >` (`TOOL_MALFORMED`); lists over 1,000 tools are refused (`TOOL_LIST_TOO_LARGE`, `maxToolsPerList`); review is linear in the list size.
+  - Every response carrying `result.tools` is reviewed; only one that answers exactly one pending `tools/list` of its session may pin. Ids match like clients match them (`"5"` answers `5`). Other lists are reviewed with pinning off (`TOOL_LIST_UNMATCHED`), and ambiguous duplicate ids fail closed. A missing, empty or non-string `nextCursor` ends the list.
+  - `http-proxy` keeps pending ids, the first-use window and warn-mode approvals per `Mcp-Session-Id`; pins and refusals are shared.
+  - `EXFIL_URL` also catches the `https:\\host`, `https:/\host`, `https:/host` and `https:host` spellings that WHATWG URL accepts.
+  - `defaultServerId()` requires the lockfile salt (no unsalted ids). A `maxToolsPerList` that is not an integer >= 1, passed to `createToolPinGuard()`, falls back to 1,000. The docs explain why a committed lockfile should not hold URL-derived ids.
+  - `mcp-guard lock` escapes control characters in the names it prints.
+  - A failed lockfile write refuses the tools instead of trusting them.
+  - First use also ends on a repeated cursor, `list_changed`, 20 pages or 60 s.
+  - Conflicting duplicate names and non-string call names are refused.
+  - `CROSS_TOOL_REFERENCE` is report-only and skips ordinary "call X first" / "use X instead" notes; `EXFIL_URL` ignores local and private URLs, and finds capture URLs glued to or nested in other URLs, trailing-dot hosts and long URLs.
+  - Exports: `createToolPinGuard` (with `forSession()`), `hashToolDefinition`, `scanToolDescription`, `loadLockfile`, `defaultServerId`, `ensureLockfileSalt`.
+- **http-proxy no longer prints its upstream URL path (`src/http-proxy.mjs`):** the startup line, `/_mcp-guard/health` and the invalid-URL error show the origin only, since a path or query can carry an API key.
+
 ## [1.2.0] - 2026-12-30
 
 Launch-readiness release: consent-safe `setup`, file-safe `wrap`, DNS-rebinding protection for `ui` and `http-proxy`, JSONC configs and complete client discovery, and outbound secrets blocked instead of silently rewritten (#60–#64).
