@@ -20,6 +20,7 @@ import {
   openSafeAuditLogger,
   createAuditRecorder,
   sanitizeLogToken,
+  buildToolGuard,
 } from "./proxy-core.mjs";
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -310,7 +311,10 @@ export async function startHttpProxy(options = {}) {
   const forwardCookies = options.forwardCookies === true;
   const refusedReasons = new Set();
 
-  const baseInspectOpts = resolveInspectOptions(options, { pseudonymizer: null });
+  const toolGuard =
+    options.toolGuard ??
+    buildToolGuard(options.toolPinning, { url: `${upstreamBase.origin}${upstreamBase.pathname}` }, (line) => logStderr(line));
+  const baseInspectOpts = resolveInspectOptions({ ...options, toolGuard }, { pseudonymizer: null });
   const explicitPseudonymizer = options.pseudonymizer ?? null;
 
   function logStderr(msg) {

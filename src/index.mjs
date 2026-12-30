@@ -31,6 +31,13 @@ import {
 } from "./proxy.mjs";
 import { DEFAULT_MAX_FRAME_DEPTH } from "./limits.mjs";
 import {
+  createToolPinGuard,
+  hashToolDefinition,
+  scanToolDescription,
+  loadLockfile,
+  defaultServerId,
+} from "./tool-pin.mjs";
+import {
   buildAuditEntry,
   createAuditLogger,
   summarizeAuditLog,
@@ -109,6 +116,11 @@ export {
   wrapMcpConfig,
   unwrapMcpConfig,
   formatJsonDiff,
+  createToolPinGuard,
+  hashToolDefinition,
+  scanToolDescription,
+  loadLockfile,
+  defaultServerId,
   applyMcpConfigTransform,
   formatCodeServerNote,
   discoverMcpConfigs,

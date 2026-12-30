@@ -241,6 +241,15 @@ export interface GuardPolicy {
   };
   redaction: PolicyRedactionConfig;
   injection: PolicyInjectionConfig;
+  toolPinning?: PolicyToolPinningConfig;
+}
+
+export interface PolicyToolPinningConfig {
+  lockfile?: string;
+  serverId?: string;
+  mode?: "block" | "warn";
+  firstUse?: "trust" | "block";
+  poisoning?: "block" | "warn" | "off";
 }
 
 export type PolicyPreset = "default" | "github" | "jira" | "slack" | "strict";
@@ -250,6 +259,7 @@ export interface RawGuardPolicy {
   tools?: PolicyToolsConfig;
   redaction?: RawPolicyRedactionConfig;
   injection?: PolicyInjectionConfig;
+  toolPinning?: PolicyToolPinningConfig;
 }
 
 export interface PolicyDecision {
@@ -267,6 +277,10 @@ export interface InspectFrameOptions {
   defaultRedactPii?: boolean;
   /** Frames nested deeper than this are refused (JSON-RPC -32005), never walked. Default 256. */
   maxFrameDepth?: number;
+  /** Tool pinning guard (`createToolPinGuard`); proxies build one from `toolPinning`. */
+  toolGuard?: ToolPinGuard | null;
+  /** Tool pinning settings for `runStdioProxy` / `startHttpProxy` (`lockfile` enables it). */
+  toolPinning?: (PolicyToolPinningConfig & { lockfile: string }) | null;
   redactOutboundPii?: boolean;
   /**
    * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
@@ -429,6 +443,8 @@ export interface WrapConfigOptions {
    * this off). Default `true`.
    */
   codeServerNoPii?: boolean;
+  /** Add `--lockfile <path> --server-id <server name>` to every wrapped server (tool pinning). */
+  lockfile?: string | null;
 }
 
 export interface UnwrapConfigOptions {
@@ -800,3 +816,65 @@ export declare function guardMcpResponse<T = unknown>(
   payload: T,
   options?: GuardMcpOptions
 ): GuardMcpResult<T>;
+
+// ---------------------------------------------------------------- tool pinning (#38)
+
+export interface ToolPinHashes {
+  description: string;
+  inputSchema: string;
+  /** title, annotations and outputSchema */
+  extra: string;
+}
+
+export interface ToolPinEvent {
+  ruleId: "TOOL_DRIFT_DETECTED" | "TOOL_UNPINNED" | "TOOL_POISONING_SUSPECTED" | "TOOL_MALFORMED" | "TOOL_PIN_WRITE_FAILED";
+  serverId: string;
+  tool: string | null;
+  fields?: Array<keyof ToolPinHashes>;
+  findings?: string[];
+  error?: string;
+}
+
+export interface ToolPinOptions {
+  /** Path of the lockfile (`mcp-guard.lock.json`); created with mode 0600 on first pin. */
+  lockfile: string;
+  /** Stable identity of the upstream server, from local config (see `defaultServerId`). */
+  serverId: string;
+  /** `block` (default): strip and refuse changed/unpinned tools. `warn`: report only. */
+  mode?: "block" | "warn";
+  /** `trust` (default): pin a server's clean tools on its first complete tools/list. */
+  firstUse?: "trust" | "block";
+  /** What to do with unpinned tools whose descriptions look poisoned. Default `block`. */
+  poisoning?: "block" | "warn" | "off";
+  log?: (event: ToolPinEvent) => void;
+}
+
+export interface ToolPinGuard {
+  serverId: string;
+  lockfile: string;
+  reviewToolsList<T>(message: T): { message: T; rules: string[] };
+  checkCall(name: string): { ruleId: string; reason: string } | null;
+}
+
+export interface ToolPoisoningFinding {
+  ruleId:
+    | "INVISIBLE_UNICODE"
+    | "HIDDEN_INSTRUCTION_TAG"
+    | "INSTRUCTION_OVERRIDE"
+    | "CONCEAL_FROM_USER"
+    | "EXFIL_URL"
+    | "SENSITIVE_FILE"
+    | "CROSS_TOOL_REFERENCE";
+  field: string;
+}
+
+export interface McpGuardLockfile {
+  version: 1;
+  servers: Record<string, { pinnedAt: string; tools: Record<string, ToolPinHashes> }>;
+}
+
+export declare function createToolPinGuard(options: ToolPinOptions): ToolPinGuard;
+export declare function hashToolDefinition(tool: unknown): ToolPinHashes;
+export declare function scanToolDescription(tool: unknown, allToolNames?: string[]): ToolPoisoningFinding[];
+export declare function loadLockfile(path: string): McpGuardLockfile;
+export declare function defaultServerId(source: { command?: string; args?: string[]; url?: string }): string;

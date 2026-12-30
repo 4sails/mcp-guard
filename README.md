@@ -92,6 +92,7 @@ npx -y @4sails/mcp-guard demo
 - **[Getting Started & Client Paths](./docs/getting-started.md)** — `setup`, `doctor`, `wrap --auto`, `ui`, Cursor / Claude / VS Code / Windsurf setup
 - **[Declarative Policy Guide (`mcp-guard.json`)](./docs/policy-guide.md)** — allow/deny globs, `argConstraints`, `customRules`, `rehydrateOutboundPii`, `policy test`
 - **[Remote Streamable HTTP / SSE Proxy Guide](./docs/http-proxy.md)** — OAuth 2.1, per-session PII isolation, SSRF protection, Docker deployment
+- **[Tool Pinning & Poisoning Guide](./docs/tool-pinning.md)** — `--lockfile`, `mcp-guard lock`, rug-pull and poisoned-description protection
 - **[CI Scanning & Audit Log Guide](./docs/ci-scanning.md)** — GitHub Actions integration, exit codes, `mcp-guard audit`
 
 ### Manual Setup (If You Prefer Editing `mcp.json` Yourself)

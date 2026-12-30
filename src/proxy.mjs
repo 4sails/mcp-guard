@@ -21,6 +21,7 @@ import {
   openSafeAuditLogger,
   createAuditRecorder,
   sanitizeLogToken,
+  buildToolGuard,
 } from "./proxy-core.mjs";
 import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError, measureJsonDepth } from "./limits.mjs";
 
@@ -523,7 +524,43 @@ function shouldRehydrateOutbound(parsed, rehydrateOutboundPii) {
   return false;
 }
 
+/**
+ * Tool pinning (`options.toolGuard`, see tool-pin.mjs) wraps the normal inspection: calls to
+ * stripped or unpinned tools are refused first, and `tools/list` responses are filtered on the
+ * raw definitions, before redaction or taint markers change the text that was pinned.
+ */
 function inspectSingleJsonRpcMessage(parsed, direction, options) {
+  const guard = options.toolGuard;
+  if (!guard || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return inspectSingleJsonRpcMessageInner(parsed, direction, options);
+  }
+  if (direction === "agent->mcp" && isToolsCallMethod(parsed.method) && typeof parsed.params?.name === "string") {
+    const denial = guard.checkCall(parsed.params.name);
+    if (denial) {
+      const hasId = parsed.id !== undefined && parsed.id !== null;
+      return {
+        action: "policy_denied",
+        message: null,
+        replyToUpstream: null,
+        replyToClient: hasId
+          ? buildPolicyDeniedError(parsed.id, safeLabel(parsed.params.name), denial.ruleId, safeLabel(denial.reason))
+          : null,
+        findings: [],
+        injectionAlerts: [],
+        policyRules: [denial.ruleId],
+        taintedPaths: [],
+      };
+    }
+  }
+  if (direction === "mcp->agent" && Array.isArray(parsed.result?.tools)) {
+    const reviewed = guard.reviewToolsList(parsed);
+    const res = inspectSingleJsonRpcMessageInner(reviewed.message, direction, options);
+    return { ...res, policyRules: [...res.policyRules, ...reviewed.rules] };
+  }
+  return inspectSingleJsonRpcMessageInner(parsed, direction, options);
+}
+
+function inspectSingleJsonRpcMessageInner(parsed, direction, options) {
   const {
     redactPii = true,
     redactOutboundPii = false,
@@ -1170,7 +1207,10 @@ export function runStdioProxy(command, args = [], options = {}) {
     forwardSignals = true,
   } = options;
 
-  const inspectOpts = resolveInspectOptions(options);
+  // Function declarations below (logAudit) are hoisted, so the guard can log through them.
+  const toolGuard =
+    options.toolGuard ?? buildToolGuard(options.toolPinning, { command, args }, (line) => logAudit(line));
+  const inspectOpts = resolveInspectOptions({ ...options, toolGuard });
 
   function logAudit(line) {
     safeWrite(stderr, `[mcp-guard] ${line}\n`);

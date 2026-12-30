@@ -15,7 +15,13 @@ const BUILT_IN_RULE_IDS = new Set([
 ]);
 const CUSTOM_RULE_ID_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
-const ALLOWED_TOP_KEYS = new Set(["$schema", "tools", "redaction", "injection"]);
+const ALLOWED_TOP_KEYS = new Set(["$schema", "tools", "redaction", "injection", "toolPinning"]);
+const ALLOWED_TOOL_PINNING_KEYS = new Set(["lockfile", "serverId", "mode", "firstUse", "poisoning"]);
+const TOOL_PINNING_ENUMS = {
+  mode: ["block", "warn"],
+  firstUse: ["trust", "block"],
+  poisoning: ["block", "warn", "off"],
+};
 const SCHEMA_URL =
   "https://raw.githubusercontent.com/4sails/mcp-guard/main/mcp-guard.schema.json";
 
@@ -396,6 +402,29 @@ export function validatePolicy(raw) {
       }
       normalized.injection.threshold = t;
     }
+  }
+
+  if (raw.toolPinning !== undefined) {
+    assertPlainObject(raw.toolPinning, "toolPinning");
+    assertAllowedKeys(raw.toolPinning, ALLOWED_TOOL_PINNING_KEYS, "toolPinning");
+    const tp = {};
+    for (const key of ["lockfile", "serverId"]) {
+      if (raw.toolPinning[key] !== undefined) {
+        if (typeof raw.toolPinning[key] !== "string" || raw.toolPinning[key].length === 0) {
+          throw new Error(`Invalid policy: "toolPinning.${key}" must be a non-empty string.`);
+        }
+        tp[key] = raw.toolPinning[key];
+      }
+    }
+    for (const [key, allowed] of Object.entries(TOOL_PINNING_ENUMS)) {
+      if (raw.toolPinning[key] !== undefined) {
+        if (!allowed.includes(raw.toolPinning[key])) {
+          throw new Error(`Invalid policy: "toolPinning.${key}" must be one of: ${allowed.join(", ")}.`);
+        }
+        tp[key] = raw.toolPinning[key];
+      }
+    }
+    normalized.toolPinning = tp;
   }
 
   return normalized;

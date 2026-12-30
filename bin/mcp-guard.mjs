@@ -2,6 +2,8 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { dirname, resolve as resolvePath } from "node:path";
+import { fetchToolsFromStdioServer, forgetServer, pinTools } from "../src/tool-lock.mjs";
 import {
   guardMcpResponse,
   createPiiPseudonymizer,
@@ -23,6 +25,8 @@ import {
   startUiServer,
   SEVERITY_RANK,
   DEFAULT_MAX_FRAME_DEPTH,
+  loadLockfile,
+  defaultServerId,
 } from "../src/index.mjs";
 
 const PKG = JSON.parse(
@@ -77,6 +81,12 @@ const VALUE_FLAGS = new Set([
   "--preset",
   "--allow-host",
   "--allow-origin",
+  "--lockfile",
+  "--server-id",
+  "--pin-mode",
+  "--pin-first-use",
+  "--poisoning",
+  "--forget",
 ]);
 
 function printHelp() {
@@ -124,7 +134,10 @@ Runtime & CI Commands:
                   [--block-min-rules <n>] [--injection-threshold <low|medium|high|critical>] [--no-pii]
                   [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
                   [--rewrite-outbound-secrets]
-                  [--allow-domain agency.dev] [--audit-log <path.jsonl>] -- <upstream-mcp-command> [args...]
+                  [--allow-domain agency.dev] [--audit-log <path.jsonl>]
+                  [--lockfile <mcp-guard.lock.json> [--server-id <id>] [--pin-mode block|warn]
+                   [--pin-first-use trust|block] [--poisoning block|warn|off]]
+                  -- <upstream-mcp-command> [args...]
       Wrap any stdio MCP server directly on stdin/stdout. Tool calls whose arguments contain a secret
       are blocked with an error (never silently rewritten) unless --rewrite-outbound-secrets is set.
 
@@ -149,6 +162,13 @@ Runtime & CI Commands:
   mcp-guard audit <logfile.jsonl|-> [--json]
       Summarize a JSONL audit log (top triggered rules, MCP tools, blocked/redacted counts, latency).
 
+  mcp-guard lock --lockfile <mcp-guard.lock.json> [--server-id <id>] [--update] [--allow-flagged]
+                 -- <stdio-mcp-command> [args...]
+  mcp-guard lock --lockfile <mcp-guard.lock.json> --forget <server-id>
+      Pin a stdio server's tools (description, input schema, annotations) so later changes
+      (rug pulls) are stripped and refused by proxy --lockfile. Poisoned-looking tools are
+      not pinned unless --allow-flagged. --forget drops a server's pins.
+
 Options:
   -v, --version    Print version and exit
   -h, --help       Print this help message
@@ -170,6 +190,7 @@ const KNOWN_COMMANDS = [
   "init",
   "policy",
   "audit",
+  "lock",
 ];
 
 function suggestCommand(input) {
@@ -216,7 +237,18 @@ const COMMAND_FLAGS = {
     bool: new Set(["--jsonl", "--no-pii", "--pseudonymize-pii", "--taint-untrusted", "--show-previews"]),
   },
   proxy: {
-    value: new Set(["--policy", "--allow-domain", "--audit-log", "--injection-threshold", "--block-min-rules"]),
+    value: new Set([
+      "--policy",
+      "--allow-domain",
+      "--audit-log",
+      "--injection-threshold",
+      "--block-min-rules",
+      "--lockfile",
+      "--server-id",
+      "--pin-mode",
+      "--pin-first-use",
+      "--poisoning",
+    ]),
     bool: new Set([
       "--taint-untrusted",
       "--no-taint",
@@ -241,6 +273,11 @@ const COMMAND_FLAGS = {
       "--block-min-rules",
       "--allow-host",
       "--allow-origin",
+      "--lockfile",
+      "--server-id",
+      "--pin-mode",
+      "--pin-first-use",
+      "--poisoning",
     ]),
     bool: new Set([
       "--taint-untrusted",
@@ -256,7 +293,15 @@ const COMMAND_FLAGS = {
     ]),
   },
   wrap: {
-    value: new Set(["--server", "--policy", "--allow-domain", "--audit-log", "--injection-threshold", "--block-min-rules"]),
+    value: new Set([
+      "--server",
+      "--policy",
+      "--allow-domain",
+      "--audit-log",
+      "--injection-threshold",
+      "--block-min-rules",
+      "--lockfile",
+    ]),
     bool: new Set([
       "--auto",
       "--dry-run",
@@ -282,6 +327,10 @@ const COMMAND_FLAGS = {
   init: {
     value: new Set(["--preset"]),
     bool: new Set(["--force"]),
+  },
+  lock: {
+    value: new Set(["--lockfile", "--server-id", "--forget"]),
+    bool: new Set(["--update", "--allow-flagged"]),
   },
   "policy test": {
     value: new Set(),
@@ -807,6 +856,8 @@ if (cmd === "wrap" || cmd === "unwrap") {
       if (wrapArgs.includes(boolFlag)) proxyFlags.push(boolFlag);
     }
     transformOpts.proxyFlags = proxyFlags;
+    const lockfileForWrap = getFlagValue(wrapArgs, "--lockfile");
+    if (lockfileForWrap) transformOpts.lockfile = resolvePath(lockfileForWrap);
     transformOpts.codeServerNoPii = !wrapArgs.includes("--keep-pii");
 
     if (wrapArgs.includes("--local")) {
@@ -1041,7 +1092,88 @@ function parseProxyFlags(flags) {
         ? true
         : undefined,
     injectionThreshold,
+    toolPinning: parseToolPinning(flags, policy, policyPath),
   };
+}
+
+/**
+ * Tool pinning settings: the policy's `toolPinning` (lockfile resolved against the policy's
+ * folder) overridden by flags. Returns `null` when no lockfile is configured. Exits 2 on bad
+ * values or an unreadable lockfile, so a broken pin file never silently turns into first use.
+ */
+function parseToolPinning(flags, policy, policyPath) {
+  const fromPolicy = policy?.toolPinning ?? {};
+  const lockfileFlag = getFlagValue(flags, "--lockfile");
+  const lockfile = lockfileFlag
+    ? resolvePath(lockfileFlag)
+    : fromPolicy.lockfile
+      ? resolvePath(dirname(resolvePath(policyPath)), fromPolicy.lockfile)
+      : null;
+  if (!lockfile) return null;
+  const pick = (flag, key, allowed) => {
+    const v = getFlagValue(flags, flag) ?? fromPolicy[key];
+    if (v !== undefined && v !== null && !allowed.includes(v)) {
+      console.error(`Error: invalid ${flag} "${v}". Expected one of: ${allowed.join(", ")}.`);
+      process.exit(2);
+    }
+    return v ?? undefined;
+  };
+  const settings = {
+    lockfile,
+    serverId: getFlagValue(flags, "--server-id") ?? fromPolicy.serverId,
+    mode: pick("--pin-mode", "mode", ["block", "warn"]),
+    firstUse: pick("--pin-first-use", "firstUse", ["trust", "block"]),
+    poisoning: pick("--poisoning", "poisoning", ["block", "warn", "off"]),
+  };
+  try {
+    loadLockfile(lockfile);
+  } catch (err) {
+    console.error(`Error: ${err?.message || err}`);
+    process.exit(2);
+  }
+  return settings;
+}
+
+if (cmd === "lock") {
+  const lockArgs = args.slice(1);
+  const sep = lockArgs.indexOf("--");
+  const own = sep === -1 ? lockArgs : lockArgs.slice(0, sep);
+  validateCommandFlags("lock", own);
+  const lockfileRaw = getFlagValue(own, "--lockfile");
+  if (!lockfileRaw) {
+    console.error("Error: specify --lockfile <path> (e.g. mcp-guard lock --lockfile ./mcp-guard.lock.json -- npx -y <server>)");
+    process.exit(2);
+  }
+  const lockfile = resolvePath(lockfileRaw);
+  const forget = getFlagValue(own, "--forget");
+  try {
+    if (forget) {
+      const existed = forgetServer(lockfile, forget);
+      console.log(existed ? `Forgot the pins for ${forget}; its next run is first use again.` : `${forget} had no pins.`);
+      process.exit(0);
+    }
+    if (sep === -1 || sep === lockArgs.length - 1) {
+      console.error("Error: put the MCP server command after --, e.g. mcp-guard lock --lockfile lock.json -- npx -y <server>");
+      process.exit(2);
+    }
+    const upstream = lockArgs.slice(sep + 1);
+    const serverId = getFlagValue(own, "--server-id") ?? defaultServerId({ command: upstream[0], args: upstream.slice(1) });
+    const tools = await fetchToolsFromStdioServer(upstream[0], upstream.slice(1));
+    const res = pinTools(lockfile, serverId, tools, {
+      update: own.includes("--update"),
+      allowFlagged: own.includes("--allow-flagged"),
+    });
+    console.log(`Pinned ${res.pinned.length} tool(s) for ${serverId} in ${lockfile}: ${res.pinned.join(", ") || "(none)"}`);
+    for (const c of res.changed) console.log(`  changed since the previous pin: ${c.name} (${c.fields.join(", ")})`);
+    for (const r of res.removed) console.log(`  no longer offered, pin removed: ${r}`);
+    for (const f of res.flagged) {
+      console.error(`  ${f.name}: not pinned, its description looks poisoned (${f.rules.join(", ")}). Use --allow-flagged to pin it anyway.`);
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error(`Error: ${err?.message || err}`);
+    process.exit(2);
+  }
 }
 
 if (cmd === "http-proxy") {
