@@ -291,7 +291,7 @@ test("ReDoS-style inputs: every new view stays well under budget on 50 KB", () =
   }
 });
 
-test("cost grows linearly with input size (no quadratic path)", () => {
+test("cost grows linearly with input size (no quadratic path)", { skip: Boolean(process.env.NODE_V8_COVERAGE) }, () => {
   const shapes = [
     (n) => "QUFB".repeat(n / 4),
     (n) => "a ".repeat(n / 2),
@@ -310,7 +310,7 @@ test("cost grows linearly with input size (no quadratic path)", () => {
   }
 });
 
-test("many adjacent short fields (split join) stay linear", () => {
+test("many adjacent short fields (split join) stay linear", { skip: Boolean(process.env.NODE_V8_COVERAGE) }, () => {
   const parts = Array.from({ length: 20000 }, (_, i) => `p${i % 10}`);
   const ms = timeMs(() => redactPayload({ parts }));
   assert.ok(ms < 1000, `${ms.toFixed(0)}ms`);

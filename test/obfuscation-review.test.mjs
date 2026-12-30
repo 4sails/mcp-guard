@@ -6,6 +6,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const src = new URL("../src/index.mjs", import.meta.url).href;
+// Timing ratios are not meaningful under V8 coverage instrumentation (the CI coverage job runs the
+// suite that way); the other CI jobs and local runs enforce them.
+const UNDER_COVERAGE = Boolean(process.env.NODE_V8_COVERAGE);
 const { redactText, redactPayload, inspectFrame } = await import(src);
 
 const AWS = ["AKIA", "Q7ZP4M2XK9LR3TNB"].join("");
@@ -69,7 +72,7 @@ for (const [name, cp] of [
 
 // Finding 6 (medium): the Unicode view of ordinary Cyrillic text (а, е, о, р, с are in the
 // confusables map) costs ~7x the plain pass and ~90 bytes per character.
-test("F6 16 MiB of Cyrillic prose redacts in under 3x the plain-pass time", () => {
+test("F6 16 MiB of Cyrillic prose redacts in under 3x the plain-pass time", { skip: UNDER_COVERAGE }, () => {
   const s = "Привіт світ, як справи? ".repeat(700_000);
   let t = performance.now(); redactText(s, { detectObfuscation: false }); const off = performance.now() - t;
   t = performance.now(); redactText(s); const on = performance.now() - t;
@@ -149,7 +152,7 @@ test("L2 both content items of a split token are redacted", () => {
   assert.deepEqual(r.findings[0].relatedPaths, ["content[0].text", "content[1].text"]);
 });
 
-test("F6 Indic and CJK prose with combining marks stays cheap", () => {
+test("F6 Indic and CJK prose with combining marks stays cheap", { skip: UNDER_COVERAGE }, () => {
   const s = "नमस्ते दुनिया, आप कैसे हैं? ".repeat(600_000);
   let t = performance.now(); redactText(s, { detectObfuscation: false }); const off = performance.now() - t;
   t = performance.now(); redactText(s); const on = performance.now() - t;

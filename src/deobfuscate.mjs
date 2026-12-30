@@ -71,13 +71,25 @@ const isAlnumAt = (text, i) => i >= 0 && i < text.length && (cls(text, i) & ALNU
  * multiple of 4 characters: MIME/GNU 76, PEM 64, any width, or groups of 4) are also emitted
  * joined, spanning the whole block, so a secret that crosses a line break is decoded too.
  */
+// Maximal runs of the base64 alphabet. A single character class under one greedy quantifier:
+// irregexp runs it as a greedy loop without a backtrack entry per character, so it is safe on
+// multi-MiB runs, and it skips non-matching text (prose in other scripts) natively.
+const BASE64_RUN_RE = /[A-Za-z0-9+/_-]+/g;
+
 function base64AndHexRuns(text, out) {
   const n = text.length;
-  // Wrapped-block state, fed one base64 run ("piece": start, coreEnd, end) at a time; only a
-  // piece that can be a non-final member (an unpadded multiple of 4, 16+ characters or exactly 4)
-  // opens a group, so ordinary words cost nothing.
-  let group = null; // [[start, coreEnd, end], …]
+  // Wrapped-block state, fed one base64 run ("piece") at a time. A piece is
+  // [start, coreEnd, end, standalone candidate or null, emitted]. Only a piece that can be a
+  // non-final member (an unpadded multiple of 4, 16+ characters or exactly 4) opens a group.
+  // Lines inside a block are not also decoded one by one: the block decode covers them.
+  let group = null;
   let groupsOfFour = false;
+  const emitStandalone = (p) => {
+    if (p[3] && !p[4]) {
+      out.push(p[3]);
+      p[4] = true;
+    }
+  };
   const emitGroup = (g) => {
     if (g.length < 2) return;
     const run = g.map(([s, , e]) => text.slice(s, e)).join("");
@@ -86,45 +98,52 @@ function base64AndHexRuns(text, out) {
     }
   };
   const flush = () => {
-    if (group && group.length > 1) {
+    if (!group) return;
+    if (group.length > 1) {
       emitGroup(group);
-      // A short final line may be the next word of prose, not the end of the block: also try
-      // the block without it (findings keep the smaller span when both views see a secret).
       const last = group[group.length - 1];
-      if (last[1] - last[0] < group[0][1] - group[0][0]) emitGroup(group.slice(0, -1));
+      // A short final line may be the next word of prose, not the end of the block: also try
+      // the block without it, and that word on its own.
+      if (last[1] - last[0] < group[0][1] - group[0][0]) {
+        if (group.length > 2) emitGroup(group.slice(0, -1));
+        else emitStandalone(group[0]);
+        emitStandalone(last);
+      }
+    } else {
+      emitStandalone(group[0]);
     }
     group = null;
   };
-  const canOpen = (s, ce, e) => {
-    const len = ce - s;
-    return e === ce && len % 4 === 0 && (len >= 16 || len === 4);
+  const canOpen = (p) => {
+    const len = p[1] - p[0];
+    return p[2] === p[1] && len % 4 === 0 && (len >= 16 || len === 4);
   };
   // Can the piece extend `group`? Two layouts: lines (each non-final line a padding-free multiple
   // of 4, 16+ characters, all of the same width), or groups of exactly 4 separated by single
   // spaces (so a 4-letter word before a token does not start a group). A final piece of length
   // 1 (mod 4) cannot end a block. The gap must be exactly "\n", "\r\n" or " ".
-  const canJoin = (s, ce) => {
+  const canJoin = (p) => {
     const prev = group[group.length - 1];
-    const gapLen = s - prev[2];
+    const gapLen = p[0] - prev[2];
     const g0 = text.charCodeAt(prev[2]);
     let gap = 0; // 1 = space, 2 = line break
     if (gapLen === 1 && g0 === 32) gap = 1;
     else if ((gapLen === 1 && g0 === 10) || (gapLen === 2 && g0 === 13 && text.charCodeAt(prev[2] + 1) === 10)) gap = 2;
     if (gap === 0) return null;
     const len = prev[1] - prev[0];
-    const pieceLen = ce - s;
+    const pieceLen = p[1] - p[0];
     if (prev[2] > prev[1] || pieceLen % 4 === 1) return null;
     const four = group.length === 1 ? len === 4 && gap === 1 && pieceLen <= 4 : groupsOfFour;
     const width = group[0][1] - group[0][0];
     const ok = four ? len === 4 && gap === 1 && pieceLen <= 4 : len % 4 === 0 && len >= 16 && len === width;
     return ok ? { four } : null;
   };
-  const onPiece = (s, ce, e) => {
+  const onPiece = (p) => {
     if (group) {
-      const j = canJoin(s, ce);
+      const j = canJoin(p);
       if (j) {
         if (group.length === 1) groupsOfFour = j.four;
-        group.push([s, ce, e]);
+        group.push(p);
         return;
       }
       // The previous piece may begin a block of its own (the last word of a line of prose,
@@ -132,50 +151,54 @@ function base64AndHexRuns(text, out) {
       const prev = group[group.length - 1];
       const hadMore = group.length > 1;
       flush();
-      if (hadMore && canOpen(prev[0], prev[1], prev[2])) {
+      if (hadMore && canOpen(prev)) {
         group = [prev];
         groupsOfFour = false;
-        const again = canJoin(s, ce);
+        const again = canJoin(p);
         if (again) {
           groupsOfFour = again.four;
-          group.push([s, ce, e]);
+          group.push(p);
           return;
         }
+        flush();
       }
-      group = null;
     }
-    if (canOpen(s, ce, e)) {
-      group = [[s, ce, e]];
+    if (canOpen(p)) {
+      group = [p];
       groupsOfFour = false;
+    } else {
+      emitStandalone(p);
     }
   };
 
-  let b64Start = -1;
-  let hexStart = -1;
-  for (let i = 0; i <= n; i++) {
-    const code = i < n ? text.charCodeAt(i) : 32;
-    const c = code < 128 ? CHAR_CLASS[code] : 0;
-    if (c === 0 && b64Start < 0 && hexStart < 0) continue; // fast path: outside any run
-    if (c & HEX) {
-      if (hexStart < 0) hexStart = i;
-    } else if (hexStart >= 0) {
-      if (i - hexStart >= OBFUSCATION_LIMITS.minHexChars) {
-        out.push({ start: hexStart, end: i, run: text.slice(hexStart, i), decode: decodeHexRun });
+  BASE64_RUN_RE.lastIndex = 0;
+  let m;
+  while ((m = BASE64_RUN_RE.exec(text)) !== null) {
+    const s0 = m.index;
+    const ce = s0 + m[0].length;
+    // Hex runs lie inside base64 runs (hex digits are a subset of the base64 alphabet).
+    let hexStart = -1;
+    for (let i = s0; i <= ce; i++) {
+      const code = i < ce ? text.charCodeAt(i) : 32;
+      const isHex = code < 128 && (CHAR_CLASS[code] & HEX) !== 0;
+      if (isHex) {
+        if (hexStart < 0) hexStart = i;
+      } else if (hexStart >= 0) {
+        if (i - hexStart >= OBFUSCATION_LIMITS.minHexChars) {
+          out.push({ start: hexStart, end: i, run: text.slice(hexStart, i), decode: decodeHexRun });
+        }
+        hexStart = -1;
       }
-      hexStart = -1;
     }
-    if (c & B64) {
-      if (b64Start < 0) b64Start = i;
-    } else if (b64Start >= 0) {
-      let end = i;
-      while (end < n && end - i < 2 && text.charCodeAt(end) === 61 /* = */) end++;
-      if (i - b64Start >= OBFUSCATION_LIMITS.minBase64Chars) {
-        out.push({ start: b64Start, end, run: text.slice(b64Start, end), decode: decodeBase64Run });
-      }
-      // Pieces of 2+ characters: a block may end in "MA==".
-      if (i - b64Start >= 2) onPiece(b64Start, i, end);
-      b64Start = -1;
-    }
+    let end = ce;
+    while (end < n && end - ce < 2 && text.charCodeAt(end) === 61 /* = */) end++;
+    const standalone =
+      ce - s0 >= OBFUSCATION_LIMITS.minBase64Chars
+        ? { start: s0, end, run: text.slice(s0, end), decode: decodeBase64Run }
+        : null;
+    // Pieces of 2+ characters: a block may end in "MA==".
+    if (ce - s0 >= 2) onPiece([s0, ce, end, standalone, false]);
+    else if (standalone) out.push(standalone);
   }
   flush();
 }
@@ -594,9 +617,18 @@ function unicodeRegions(text) {
     ascii = strip = look = nfkc = false;
   };
   for (let i = 0; i < n; ) {
-    const cp = text.codePointAt(i);
-    const w = cp > 0xffff ? 2 : 1;
-    const c = cp < 0x80 ? (cp === 32 || (cp >= 9 && cp <= 13) ? SPACE : KEEP) : classOf(cp);
+    let cp = text.charCodeAt(i);
+    let w = 1;
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < n) {
+      cp = text.codePointAt(i);
+      if (cp > 0xffff) w = 2;
+    }
+    let c;
+    if (cp < 0x80) c = cp === 32 || (cp >= 9 && cp <= 13) ? SPACE : KEEP;
+    else {
+      c = cp < 0x10000 ? BMP_CLASS[cp] : 0;
+      if (c === 0) c = classOf(cp);
+    }
     if (c === SPACE) {
       endToken(i);
     } else {
@@ -706,6 +738,8 @@ const SPACED_TOKEN = new Uint8Array(128);
 for (const ch of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-:@.") {
   SPACED_TOKEN[ch.charCodeAt(0)] = 1;
 }
+// Fixed-length pattern (no repeated group): where a spaced-out run can start.
+const SPACED_START_RE = /[A-Za-z0-9+/=_\-:@.][ \t\u00A0|,\u2022\u00B7][A-Za-z0-9+/=_\-:@.][ \t\u00A0|,\u2022\u00B7]/g;
 const isSpacedToken = (c) => c < 128 && SPACED_TOKEN[c] === 1;
 const isSpacedSeparator = (c) => c === 32 || c === 9 || c === 0xa0 || c === 124 || c === 44 || c === 0x2022 || c === 0xb7;
 
@@ -734,6 +768,14 @@ export function spacedOutViews(text) {
   };
   let i = 0;
   while (i < n) {
+    // Jump (natively) to the next "token separator token separator": a run needs at least that.
+    SPACED_START_RE.lastIndex = i;
+    const next = SPACED_START_RE.exec(text);
+    if (!next) break;
+    if (next.index > i) {
+      i = next.index;
+      continue;
+    }
     if (!isSpacedToken(text.charCodeAt(i))) {
       i++;
       continue;
