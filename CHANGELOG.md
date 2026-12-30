@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **`mcp-guard scan --format sarif` (`src/sarif.mjs`, `bin/mcp-guard.mjs`, `docs/sarif.md`):** prints a SARIF 2.1.0 log for GitHub code scanning and other SARIF tools. Every built-in rule (secrets, PII, prompt injection, ACL) gets a name, descriptions, help, `level` and GitHub `security-severity`; custom policy rules get an entry too. Results point at the file, line and column of the JSON value and carry the JSON path. The log never contains the value, its preview, its SHA-256 fingerprint or the source line, and `--show-previews` is refused with it. `partialFingerprints` come from rule, file, record and path only (stable across secret rotation and reformatting), and pre-set `primaryLocationLineHash` so `upload-sarif` does not hash secret-bearing lines. In SARIF mode `scan` takes several files and writes one run. Also `buildSarifLog()` for programmatic use. Closes the SARIF part of #45.
 
+### Fixed
+- **`mcp-guard scan` could cut a large report short on macOS (`bin/mcp-guard.mjs`):** stdout to a pipe is asynchronous there, and the command exited right after `console.log()`, so output past 64 KiB was lost (invalid JSON). The report is now fully written before exit.
+
 ### Changed
 - **`mcp-guard scan` refuses extra file arguments without `--format sarif` (`bin/mcp-guard.mjs`):** before, `scan a.json b.json` scanned only `a.json` and silently ignored the rest; it now exits `2` and says to use `--format sarif` for several files.
 

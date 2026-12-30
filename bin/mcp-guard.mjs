@@ -645,6 +645,17 @@ function toArtifactUri(filePath) {
   return { uri: pathToFileURL(abs).href };
 }
 
+/**
+ * Prints a report and exits once it is fully written. stdout to a pipe is asynchronous on macOS,
+ * so console.log() followed by process.exit() cut large reports (SARIF logs are > 64 KiB) short.
+ * Never resolves; await it so no later command code runs.
+ */
+function printAndExit(text, code) {
+  return new Promise(() => {
+    process.stdout.write(`${text}\n`, () => process.exit(code));
+  });
+}
+
 /** guardMcpResponse, but an over-deep input is a clean usage error (exit 2), not a crash. */
 function guardOrExit(value, opts, label) {
   try {
@@ -754,8 +765,7 @@ if (cmd === "scan") {
       toolVersion: VERSION,
       customRules: policy?.redaction?.customRules ?? null,
     });
-    console.log(JSON.stringify(log, null, 2));
-    process.exit(unsafe ? 1 : 0);
+    await printAndExit(JSON.stringify(log, null, 2), unsafe ? 1 : 0);
   }
 
   const raw = readInputSource(filePath);
@@ -789,13 +799,11 @@ if (cmd === "scan") {
       records,
     };
 
-    console.log(JSON.stringify(aggregate, null, 2));
-    process.exit(aggregate.safe ? 0 : 1);
+    await printAndExit(JSON.stringify(aggregate, null, 2), aggregate.safe ? 0 : 1);
   }
 
   const result = guardOrExit(parsed.data, guardOpts, sourceLabel);
-  console.log(JSON.stringify(sanitizeReportForCli(result.report, showPreviews), null, 2));
-  process.exit(result.report.safe ? 0 : 1);
+  await printAndExit(JSON.stringify(sanitizeReportForCli(result.report, showPreviews), null, 2), result.report.safe ? 0 : 1);
 }
 
 if (cmd === "wrap" || cmd === "unwrap") {
