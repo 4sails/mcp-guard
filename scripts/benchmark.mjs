@@ -4,7 +4,7 @@
  * - 350 real public Apache Kafka JIRA issues & dev@kafka.apache.org emails
  * - 8 tricky benign engineering probes
  * - 24 labelled indirect prompt-injection attacks (including subtle natural-language misses)
- * - 24 planted synthetic secrets across every supported format (constructed at runtime)
+ * - 27 planted synthetic secrets, one per secret rule (constructed at runtime)
  */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -54,6 +54,19 @@ export function buildPlantedSecrets() {
       value: `${["-----BEGIN", "ENCRYPTED", "PRIVATE KEY-----"].join(" ")}\n${["MIIFDjBABgkqhkiG9w0BBQ0w", "MzAbBgkqhkiG9w0BBQwwDgQI"].join("")}`,
     },
     { id: "DATABASE_URI_CREDENTIALS", value: "redis://:s3cr3tpass@cache.internal:6379/0" },
+    {
+      id: "HTTP_BASIC_AUTH_URI",
+      value: `https://${["deploy", "Tr0ub4dorSynth3tic"].join(":")}@ci.internal.example/repo.git`,
+    },
+    {
+      id: "JWT_TOKEN",
+      value: [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "eyJzdWIiOiJkZW1vLXVzZXIiLCJpYXQiOjE3MDAwMDAwMDB9",
+        "Q2xEZW1vT25seVNpZ25hdHVyZVZhbHVlMDAwMDAwMDA",
+      ].join("."),
+    },
+    { id: "BEARER_TOKEN", value: `Authorization: Bearer ${["Zx9", "Kq4mT7vR2pL8wN3cB6yH1dF5"].join("")}` },
     {
       id: "HIGH_ENTROPY_SECRET",
       value: `STRIPE_WEBHOOK_SECRET=${["K9mP2xQ7", "vL4nR8wT", "1yB6zC3f"].join("")}`,

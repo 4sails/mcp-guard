@@ -24,7 +24,7 @@ curl http://127.0.0.1:8787/_mcp-guard/health
 ## 2. Protocol & Security Features
 
 - **Per-session PII & audit isolation:** PII pseudonymizer vaults and `tools/call` pending-call maps are partitioned by `Mcp-Session-Id` (bounded LRU of 256 sessions + 30-minute idle TTL, cleared immediately on `DELETE`). Sessionless requests use ephemeral vaults with outbound re-hydration disabled.
-- **OAuth 2.1 compatibility:** Preserves exact non-2xx status codes and `WWW-Authenticate` headers (including empty-body `401 Unauthorized` challenges) and routes RFC 9728 `/.well-known/*` discovery paths to the upstream origin root.
+- **OAuth 2.1 pass-through (not authentication):** mcp-guard does not authenticate clients or validate tokens; it forwards the upstream's auth flow unchanged. It preserves exact non-2xx status codes and `WWW-Authenticate` headers (including empty-body `401 Unauthorized` challenges) and routes RFC 9728 `/.well-known/*` discovery paths to the upstream origin root.
 - **SSRF redirect protection:** All upstream requests use `redirect: "manual"` so a compromised upstream cannot issue 3xx redirects to internal or cloud-metadata endpoints.
 - **SSE & JSON-RPC batch support:** Decodes chunked multi-byte UTF-8 SSE frames safely (`StringDecoder`), merges policy-denied replies into mixed JSON-RPC batch responses, and forwards `Last-Event-ID` on SSE resume.
 - **Bounded request size:** Enforces a `16 MiB` default frame cap (`413 Payload Too Large`).

@@ -35,8 +35,8 @@ test("Scored Apache Kafka corpus enforces 0% benign FP rate, 100% secret catch, 
     `Benign probes wrongly blocked in --block-injections mode: ${JSON.stringify(report.benignProbes.blockedInBlockMode)}`
   );
 
-  // 3. Planted synthetic secrets: 100% catch rate across all 24 supported formats + IPv4/semver preservation
-  assert.equal(report.secrets.total, 24);
+  // 3. Planted synthetic secrets: 100% catch rate, one per secret rule (27) + IPv4/semver preservation
+  assert.equal(report.secrets.total, 27);
   assert.equal(
     report.secrets.missedCount,
     0,
@@ -59,4 +59,12 @@ test("Scored Apache Kafka corpus enforces 0% benign FP rate, 100% secret catch, 
     report.latency.p99Ms < 15,
     `p99 latency regression: ${report.latency.p99Ms}ms (expected <15ms)`
   );
+});
+
+test("the planted secret set covers every secret rule exactly once", async () => {
+  const { buildPlantedSecrets } = await import("../scripts/benchmark.mjs");
+  const { SECRET_RULES } = await import("../src/index.mjs");
+  const planted = buildPlantedSecrets().map((s) => s.id);
+  assert.equal(new Set(planted).size, planted.length, "no duplicates");
+  assert.deepEqual([...planted].sort(), SECRET_RULES.map((r) => r.id).sort());
 });
