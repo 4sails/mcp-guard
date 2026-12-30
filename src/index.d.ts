@@ -796,6 +796,96 @@ export declare function formatDoctorReport(report: DoctorReport): string;
 export declare function runSetupWizard(options?: SetupWizardOptions): Promise<SetupWizardResult>;
 export declare function startUiServer(options?: UiServerOptions): Promise<UiServerHandle>;
 
+/** One scanned document for `buildSarifLog`. */
+export interface SarifScanInput {
+  /** The `report` returned by `guardMcpResponse`. */
+  report: GuardMcpReport;
+  /** Artifact URI: a relative path (resolved against `%SRCROOT%`), a `file:` URI, or `"stdin"`. */
+  uri?: string;
+  /** The JSON text the report came from; enables line and column in results. */
+  source?: string;
+  /** 1-based line where `source` starts in the file (JSONL records). Default 1. */
+  startLine?: number;
+}
+
+export interface BuildSarifLogOptions {
+  /** Version recorded as `tool.driver.version` / `semanticVersion`. */
+  toolVersion?: string | null;
+  /** `redaction.customRules` entries, so their ids get rule metadata. */
+  customRules?: Array<{ id: string; severity?: Severity | string }> | null;
+}
+
+export interface SarifMultiformatMessage {
+  text: string;
+  markdown?: string;
+}
+
+export interface SarifReportingDescriptor {
+  id: string;
+  name: string;
+  shortDescription: SarifMultiformatMessage;
+  fullDescription: SarifMultiformatMessage;
+  help: SarifMultiformatMessage;
+  defaultConfiguration: { level: SarifLevel };
+  properties: {
+    tags: string[];
+    precision: "high" | "medium";
+    severity: Severity;
+    "security-severity": string;
+  };
+}
+
+export type SarifLevel = "none" | "note" | "warning" | "error";
+
+export interface SarifResult {
+  ruleId: string;
+  ruleIndex: number;
+  level: SarifLevel;
+  message: { text: string };
+  locations: Array<{
+    physicalLocation: {
+      artifactLocation: { uri: string; uriBaseId?: string };
+      region?: { startLine: number; startColumn?: number };
+    };
+    logicalLocations?: Array<{ fullyQualifiedName: string; kind: string }>;
+  }>;
+  partialFingerprints: Record<string, string>;
+  properties: {
+    category: "secret" | "pii" | "prompt-injection" | "acl";
+    severity: Severity;
+    jsonPath?: string;
+    inKey?: boolean;
+    tier?: RuleTier;
+  };
+}
+
+export interface SarifLog {
+  $schema: string;
+  version: "2.1.0";
+  runs: Array<{
+    tool: {
+      driver: {
+        name: string;
+        version?: string;
+        semanticVersion?: string;
+        informationUri: string;
+        rules: SarifReportingDescriptor[];
+      };
+    };
+    columnKind: "utf16CodeUnits";
+    results: SarifResult[];
+  }>;
+}
+
+/**
+ * Builds a SARIF 2.1.0 log (for GitHub code scanning) from `guardMcpResponse` reports. Never
+ * includes secret or PII values, previews, hashes or source snippets.
+ */
+export declare function buildSarifLog(
+  scans?: SarifScanInput[],
+  options?: BuildSarifLogOptions
+): SarifLog;
+
 export declare function guardMcpResponse<T = unknown>(
   payload: T,
   options?: GuardMcpOptions

@@ -15,6 +15,7 @@ npx -y @4sails/mcp-guard scan ./mcp-export.json \
 cat mcp-transcript.jsonl | npx -y @4sails/mcp-guard scan - --jsonl --taint-untrusted
 ```
 
+- **GitHub code scanning:** add `--format sarif` to get a SARIF 2.1.0 log for `github/codeql-action/upload-sarif`; see [SARIF Output & GitHub Code Scanning](./sarif.md).
 - **CI log safety:** Raw secret previews are omitted by default (only SHA-256 hashes and rule IDs are printed). Pass `--show-previews` only when debugging locally.
 - **Exit codes:**
   - `0` — clean (no findings, no injection alerts, ACL passed)
