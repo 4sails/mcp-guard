@@ -188,7 +188,13 @@ function runCli(args, { cwd, home }) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [CLI_PATH, ...args], {
       cwd,
-      env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config") },
+      env: {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: join(home, ".config"),
+        APPDATA: join(home, "AppData", "Roaming"),
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -212,12 +218,19 @@ test("CLI wrap --auto --apply reports a broken file and still processes every ot
     mkdirSync(join(cwd, ".cursor"), { recursive: true });
     mkdirSync(join(cwd, ".vscode"), { recursive: true });
     mkdirSync(join(home, ".cursor"), { recursive: true });
-    mkdirSync(join(home, ".config", "Code", "User"), { recursive: true });
+    // VS Code's user-level config lives in a different place on each OS.
+    const vsUserDir =
+      process.platform === "darwin"
+        ? join(home, "Library", "Application Support", "Code", "User")
+        : process.platform === "win32"
+          ? join(home, "AppData", "Roaming", "Code", "User")
+          : join(home, ".config", "Code", "User");
+    mkdirSync(vsUserDir, { recursive: true });
     // Discovery order: project Cursor (broken) comes first.
     writeFileSync(join(cwd, ".cursor", "mcp.json"), "{bad");
     writeFileSync(join(cwd, ".vscode", "mcp.json"), VSCODE_JSONC);
     writeFileSync(join(home, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { g: { command: "npx", args: ["g"] } } }));
-    writeFileSync(join(home, ".config", "Code", "User", "mcp.json"), `{ // user\n "servers": { "u": { "command": "npx" } } }\n`);
+    writeFileSync(join(vsUserDir, "mcp.json"), `{ // user\n "servers": { "u": { "command": "npx" } } }\n`);
     writeFileSync(join(home, ".claude.json"), JSON.stringify(claudeJson()));
 
     const r = await runCli(["wrap", "--auto", "--apply", "--global"], { cwd, home });
@@ -230,7 +243,7 @@ test("CLI wrap --auto --apply reports a broken file and still processes every ot
     assert.ok(vs.includes("// pinned below"));
     assert.equal(isWrappedServer(parseJsonc(vs).value.servers.fs), true);
     assert.equal(isWrappedServer(JSON.parse(readFileSync(join(home, ".cursor", "mcp.json"), "utf8")).mcpServers.g), true);
-    const user = readFileSync(join(home, ".config", "Code", "User", "mcp.json"), "utf8");
+    const user = readFileSync(join(vsUserDir, "mcp.json"), "utf8");
     assert.ok(user.includes("// user"));
     assert.equal(isWrappedServer(parseJsonc(user).value.servers.u), true);
     const cj = JSON.parse(readFileSync(join(home, ".claude.json"), "utf8"));
