@@ -6,7 +6,13 @@
  */
 import { spawn } from "node:child_process";
 import { createFrameParser, encodeFrame, resolveSpawnSpec } from "./proxy.mjs";
-import { hashToolDefinition, loadLockfile, scanToolDescription, updateLockfile } from "./tool-pin.mjs";
+import { canonicalJson, hashToolDefinition, loadLockfile, scanToolDescription, updateLockfile } from "./tool-pin.mjs";
+
+const hasOwn = (obj, key) =>
+  obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, configurable: true, writable: true });
+}
 
 /**
  * Runs `command args` as an MCP stdio server, performs `initialize`, and resolves with every
@@ -77,7 +83,8 @@ export function fetchToolsFromStdioServer(command, args = [], { timeoutMs = 30_0
  */
 export function pinTools(lockfile, serverId, tools, { update = false, allowFlagged = false } = {}) {
   const names = tools.map((t) => t?.name).filter((n) => typeof n === "string");
-  const previous = loadLockfile(lockfile).servers[serverId];
+  const servers = loadLockfile(lockfile).servers;
+  const previous = hasOwn(servers, serverId) ? servers[serverId] : null;
   if (previous && !update) {
     const err = new Error(`${serverId} is already pinned in ${lockfile}; re-run with --update to replace its pins.`);
     err.code = "ALREADY_PINNED";
@@ -85,29 +92,42 @@ export function pinTools(lockfile, serverId, tools, { update = false, allowFlagg
   }
   const pinned = {};
   const flagged = [];
+  const definitions = new Map();
   for (const tool of tools) {
     if (!tool || typeof tool.name !== "string" || !tool.name) continue;
-    const findings = scanToolDescription(tool, names);
+    const c = canonicalJson(tool);
+    const prev = definitions.get(tool.name);
+    if (prev === undefined) definitions.set(tool.name, c);
+    else if (prev !== c) definitions.set(tool.name, null); // conflicting duplicate
+  }
+  for (const [name] of definitions) {
+    if (definitions.get(name) === null) flagged.push({ name, rules: ["TOOL_DUPLICATE_CONFLICT"] });
+  }
+  for (const tool of tools) {
+    if (!tool || typeof tool.name !== "string" || !tool.name) continue;
+    if (definitions.get(tool.name) === null || hasOwn(pinned, tool.name)) continue;
+    // Only blocking findings keep a tool out; report-only notes (cross-tool) do not.
+    const findings = scanToolDescription(tool, names).filter((f) => f.blocking);
     if (findings.length > 0 && !allowFlagged) {
       flagged.push({ name: tool.name, rules: [...new Set(findings.map((f) => f.ruleId))] });
       continue;
     }
-    pinned[tool.name] = hashToolDefinition(tool);
+    setOwn(pinned, tool.name, hashToolDefinition(tool));
   }
   const changed = [];
   const removed = [];
   if (previous) {
     for (const [name, hashes] of Object.entries(pinned)) {
-      const old = previous.tools?.[name];
+      const old = hasOwn(previous.tools, name) ? previous.tools[name] : null;
       if (old) {
         const fields = Object.keys(hashes).filter((f) => old[f] !== hashes[f]);
         if (fields.length > 0) changed.push({ name, fields });
       }
     }
-    for (const name of Object.keys(previous.tools ?? {})) if (!pinned[name]) removed.push(name);
+    for (const name of Object.keys(previous.tools ?? {})) if (!hasOwn(pinned, name)) removed.push(name);
   }
   updateLockfile(lockfile, (lock) => {
-    lock.servers[serverId] = { pinnedAt: new Date().toISOString(), tools: pinned };
+    setOwn(lock.servers, serverId, { pinnedAt: new Date().toISOString(), tools: pinned });
   });
   return { pinned: Object.keys(pinned), flagged, changed, removed };
 }
@@ -116,8 +136,8 @@ export function pinTools(lockfile, serverId, tools, { update = false, allowFlagg
 export function forgetServer(lockfile, serverId) {
   let existed = false;
   updateLockfile(lockfile, (lock) => {
-    existed = Boolean(lock.servers[serverId]);
-    delete lock.servers[serverId];
+    existed = hasOwn(lock.servers, serverId);
+    if (existed) delete lock.servers[serverId];
   });
   return existed;
 }

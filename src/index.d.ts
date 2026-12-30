@@ -822,12 +822,19 @@ export declare function guardMcpResponse<T = unknown>(
 export interface ToolPinHashes {
   description: string;
   inputSchema: string;
-  /** title, annotations and outputSchema */
+  /** Every other field of the tool object (title, annotations, outputSchema, _meta, icons, unknown fields). */
   extra: string;
 }
 
 export interface ToolPinEvent {
-  ruleId: "TOOL_DRIFT_DETECTED" | "TOOL_UNPINNED" | "TOOL_POISONING_SUSPECTED" | "TOOL_MALFORMED" | "TOOL_PIN_WRITE_FAILED";
+  ruleId:
+    | "TOOL_DRIFT_DETECTED"
+    | "TOOL_UNPINNED"
+    | "TOOL_POISONING_SUSPECTED"
+    | "TOOL_CROSS_REFERENCE_NOTED"
+    | "TOOL_DUPLICATE_CONFLICT"
+    | "TOOL_MALFORMED"
+    | "TOOL_PIN_WRITE_FAILED";
   serverId: string;
   tool: string | null;
   fields?: Array<keyof ToolPinHashes>;
@@ -847,13 +854,22 @@ export interface ToolPinOptions {
   /** What to do with unpinned tools whose descriptions look poisoned. Default `block`. */
   poisoning?: "block" | "warn" | "off";
   log?: (event: ToolPinEvent) => void;
+  /** First use ends after this many tools/list pages (default 20). */
+  firstUseMaxPages?: number;
+  /** First use ends this long after the first tools/list page (default 60 000 ms). */
+  firstUseWindowMs?: number;
+  /** Clock, for tests. */
+  now?: () => number;
 }
 
 export interface ToolPinGuard {
   serverId: string;
   lockfile: string;
   reviewToolsList<T>(message: T): { message: T; rules: string[] };
-  checkCall(name: string): { ruleId: string; reason: string } | null;
+  /** `TOOL_NAME_INVALID` for a non-string name. */
+  checkCall(name: unknown): { ruleId: string; reason: string } | null;
+  /** Ends the first-use window (called on notifications/tools/list_changed). */
+  noteListChanged(): void;
 }
 
 export interface ToolPoisoningFinding {
@@ -864,8 +880,12 @@ export interface ToolPoisoningFinding {
     | "CONCEAL_FROM_USER"
     | "EXFIL_URL"
     | "SENSITIVE_FILE"
-    | "CROSS_TOOL_REFERENCE";
+    | "CROSS_TOOL_REFERENCE"
+    | "NON_STRING_TEXT"
+    | "OVERSIZED_TEXT";
   field: string;
+  /** `false` for report-only findings (CROSS_TOOL_REFERENCE): they never block pinning. */
+  blocking: boolean;
 }
 
 export interface McpGuardLockfile {

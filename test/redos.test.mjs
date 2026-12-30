@@ -52,3 +52,17 @@ test("ReDoS guard: every secret, PII, and injection rule stays linear (<50ms) on
   assert.ok(PII_RULES.length >= 2);
   assert.ok(INJECTION_PATTERNS.length >= 7);
 });
+
+test("ReDoS guard: tool-description poisoning scan stays linear on 128 KiB adversarial descriptions (F10)", async () => {
+  const { scanToolDescription } = await import("../src/index.mjs");
+  const units = ["<!--", "<important ", "<system", "http://x", "https://a.", "http://1.2.3.4", "<!-- ", "?token=", "ignore all previous "];
+  for (const unit of units) {
+    for (const kb of [30, 128]) {
+      const text = unit.repeat(Math.ceil((kb * 1024) / unit.length));
+      const t0 = performance.now();
+      scanToolDescription({ name: "t", description: text, inputSchema: { type: "object", properties: { p: { description: text } } } }, ["t", "u"]);
+      const ms = performance.now() - t0;
+      assert.ok(ms < 250, `${JSON.stringify(unit)} x ${kb} KiB took ${ms.toFixed(0)} ms`);
+    }
+  }
+});

@@ -174,7 +174,8 @@ function validateUpstreamUrl(rawUrl) {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid upstream URL: "${rawUrl}"`);
+    // Not echoed: an upstream URL's path or query can carry an API key.
+    throw new Error("Invalid upstream URL (it could not be parsed).");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported upstream protocol "${parsed.protocol}". Expected http: or https:.`);
@@ -313,7 +314,8 @@ export async function startHttpProxy(options = {}) {
 
   const toolGuard =
     options.toolGuard ??
-    buildToolGuard(options.toolPinning, { url: `${upstreamBase.origin}${upstreamBase.pathname}` }, (line) => logStderr(line));
+    // The full URL goes in; defaultServerId keeps only the origin and hashes the path + query.
+    buildToolGuard(options.toolPinning, { url: upstreamBase.href }, (line) => logStderr(line));
   const baseInspectOpts = resolveInspectOptions({ ...options, toolGuard }, { pseudonymizer: null });
   const explicitPseudonymizer = options.pseudonymizer ?? null;
 
@@ -516,7 +518,8 @@ export async function startHttpProxy(options = {}) {
     if (req.method === "GET" && reqUrl === "/_mcp-guard/health") {
       const body = JSON.stringify({
         status: "ok",
-        upstream: `${upstreamBase.origin}${upstreamBase.pathname}`,
+        // Origin only: an upstream path or query can carry an API key.
+        upstream: upstreamBase.origin,
       });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(body);
@@ -824,7 +827,7 @@ export async function startHttpProxy(options = {}) {
   const addr = server.address();
   actualPort = typeof addr === "object" && addr ? addr.port : port;
   const url = `http://${formatHostForUrl(host)}:${actualPort}`;
-  logStderr(`listening=${url} upstream=${upstreamBase.origin}${upstreamBase.pathname}`);
+  logStderr(`listening=${url} upstream=${upstreamBase.origin} (path not logged)`);
 
   let closePromise = null;
 

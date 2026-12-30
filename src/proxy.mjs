@@ -637,8 +637,13 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
   if (!guard || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return inspectSingleJsonRpcMessageInner(parsed, direction, options);
   }
-  if (direction === "agent->mcp" && isToolsCallMethod(parsed.method) && typeof parsed.params?.name === "string") {
-    const denial = guard.checkCall(parsed.params.name);
+  if (direction === "mcp->agent" && parsed.method === "notifications/tools/list_changed") {
+    // Tools added after this are "new", never first use (first-use trust ends here).
+    guard.noteListChanged?.();
+  }
+  if (direction === "agent->mcp" && isToolsCallMethod(parsed.method)) {
+    // A non-string name is refused too: never forwarded past the guard (TOOL_NAME_INVALID).
+    const denial = guard.checkCall(parsed.params?.name);
     if (denial) {
       const hasId = parsed.id !== undefined && parsed.id !== null;
       return {
@@ -646,7 +651,12 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
         message: null,
         replyToUpstream: null,
         replyToClient: hasId
-          ? buildPolicyDeniedError(parsed.id, safeLabel(parsed.params.name), denial.ruleId, safeLabel(denial.reason))
+          ? buildPolicyDeniedError(
+              parsed.id,
+              typeof parsed.params?.name === "string" ? safeLabel(parsed.params.name) : null,
+              denial.ruleId,
+              safeLabel(denial.reason)
+            )
           : null,
         findings: [],
         injectionAlerts: [],
