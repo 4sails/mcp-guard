@@ -55,12 +55,15 @@ Paths are built from object keys, and keys are text from the scanned data, so th
 
 GitHub accepts at most 25,000 results per run. Past that, `scan` keeps the most severe 25,000 and adds a run-level notification (`invocations[0].toolExecutionNotifications`, id `MCPG_RESULTS_TRUNCATED`) saying how many were left out. It also prints a warning on stderr and still exits `1`. Rule descriptions are capped at 1,024 characters and tags at 20 per rule. If custom rules push the table past 25,000 rules, only the built-in rules and those with results are kept.
 
-### Other limits
+### Known limits
 
-- **File names are copied as given.** A secret in a file or directory name reaches `artifactLocation.uri`, because GitHub needs the real path to link the result. Don't name files after credentials.
+- **Symlinks are followed.** `scan` reads the file a path points to, so a symlink in a scanned repository can make it read a file outside the checkout. Its JSON paths (key names) then appear in the SARIF log, never its values. Scan only paths you trust, or resolve them first.
+- **Key-name-only secrets used as keys.** Some secrets are recognised only by a neighbouring key name: a high-entropy string under `api_key`, for example. When such a string is itself an object key, nothing names it, so it is not detected and appears in paths. The JSON report behaves the same way.
+- **File names go into artifact URIs unchanged.** A file named after a token puts the token in `artifactLocation.uri`, because GitHub needs the real path to link the result. The name is already in the repository tree; don't name files after credentials.
+- **Paths outside the working directory become absolute `file://` URIs**, which show the runner's directory layout. Scan from the repository root with relative paths.
+- **Custom rule ids are checked.** `buildSarifLog()` refuses (throws `TypeError`) a custom rule id, or an unknown rule id in a finding, that does not match `/^[A-Z][A-Z0-9_]{1,63}$/`. That is the same pattern the policy loader enforces for `redaction.customRules`, so `scan --policy` is never affected.
 - **One bad input stops the whole scan.** An unparseable or over-deep (more than 256 levels) file is a usage error: exit `2`, no SARIF at all, never a partial log. Parse errors give the line and column only, never input text.
-- **Long paths are shortened.** Paths are cut to 200 characters in messages and 1,000 in `jsonPath` and logical locations.
-- **`--no-pii` leaves PII in keys.** PII used as an object key is then not redacted and shows in paths.
+- **Long paths are shortened**, to 200 characters in messages and 1,000 in `jsonPath` and logical locations.
 - **Upload size is not checked.** GitHub's 10 MB (compressed) upload limit is not enforced; split very large scans with several `category` values.
 - **Output must be fully written.** If stdout cannot be written (closed pipe, full disk), `scan` exits `2`, never `0` with no output.
 

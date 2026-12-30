@@ -175,3 +175,17 @@ test("L2: scan parse errors give line and column, never input text", async () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("L7: buildSarifLog refuses custom rule ids the policy loader would refuse", () => {
+  const report = { findings: [], injectionAlerts: [], acl: null };
+  for (const id of ["bad id", "[x](https://evil.example)", "lower", "A", "X".repeat(65), "\u202EABC", 42, ""]) {
+    assert.throws(() => buildSarifLog([{ report }], { customRules: [{ id, severity: "high" }] }), /custom rule id/i, String(id));
+  }
+  // Unknown rule ids reaching it through findings are held to the same pattern.
+  const bad = { findings: [{ ruleId: "[click](https://evil.example)", severity: "high", path: "a" }], injectionAlerts: [], acl: null };
+  assert.throws(() => buildSarifLog([{ report: bad, uri: "a.json" }]), /rule id/i);
+  // Valid ids still work.
+  const ok = buildSarifLog([{ report }], { customRules: [{ id: "ACME_INTERNAL_ID", severity: "medium" }] });
+  assert.ok(ok.runs[0].tool.driver.rules.some((r) => r.id === "ACME_INTERNAL_ID"));
+  assert.deepEqual(validateSarif(ok), []);
+});

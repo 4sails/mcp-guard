@@ -109,6 +109,17 @@ const INJECTION_DOCS = {
 };
 
 const ACL_RULE_ID = "ACL_UNSUPPORTED_PAYLOAD";
+// Same pattern the policy loader enforces for redaction.customRules ids. Ids are written into
+// SARIF as rule ids, names and messages, so library callers are held to it too.
+const CUSTOM_RULE_ID_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function assertRuleId(id, what) {
+  if (typeof id !== "string" || !CUSTOM_RULE_ID_RE.test(id)) {
+    throw new TypeError(
+      `buildSarifLog: ${what} ${JSON.stringify(String(id)).slice(0, 80)} must match /^[A-Z][A-Z0-9_]{1,63}$/.`
+    );
+  }
+}
 const PII_RULE_IDS = new Set(PII_RULES.map((r) => r.id));
 
 const CWE_TAGS = {
@@ -288,9 +299,10 @@ function buildRuleTable(customRules) {
   add(aclDescriptor());
   if (Array.isArray(customRules)) {
     for (const r of customRules) {
-      if (r && typeof r.id === "string" && r.id) {
-        add(genericDescriptor(r.id, String(r.severity ?? "high").toLowerCase(), "secret", ["custom"]));
-      }
+      if (!r || typeof r !== "object") continue;
+      if (indexById.has(r.id)) continue; // a built-in id names the built-in rule
+      assertRuleId(r.id, "custom rule id");
+      add(genericDescriptor(r.id, String(r.severity ?? "high").toLowerCase(), "secret", ["custom"]));
     }
   }
   return { rules, indexById, add };
@@ -627,6 +639,8 @@ function fingerprint(parts) {
  *   starts in the file (JSONL records).
  * @param options `{ toolVersion, customRules }`; `customRules` adds rule metadata for
  *   `redaction.customRules` ids.
+ * @throws TypeError when a custom rule id, or the id of a finding from an unknown rule, does not
+ *   match `/^[A-Z][A-Z0-9_]{1,63}$/` (the pattern the policy loader enforces).
  */
 export function buildSarifLog(scans = [], options = {}) {
   const { toolVersion = null, customRules = null } = options;
@@ -681,6 +695,7 @@ export function buildSarifLog(scans = [], options = {}) {
     for (const it of items) {
       const ruleId = typeof it.ruleId === "string" && it.ruleId ? it.ruleId : "UNKNOWN_RULE";
       if (!table.indexById.has(ruleId)) {
+        assertRuleId(ruleId, "rule id");
         table.add(genericDescriptor(ruleId, it.severity, it.kind));
       }
       const ruleIndex = table.indexById.get(ruleId);

@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **`mcp-guard scan` could cut a large report short on macOS (`bin/mcp-guard.mjs`):** stdout to a pipe is asynchronous there, and the command exited right after `console.log()`, so output past 64 KiB was lost (invalid JSON). The report is now fully written before exit. If stdout cannot be written (EPIPE, full disk), `scan` exits `2` instead of `0`.
-- **SARIF runs stay within GitHub's limits (`src/sarif.mjs`):** at most 25,000 results per run, most severe first, with a run-level notification and a stderr warning when results are left out; rule descriptions are capped at 1,024 characters and tags at 20.
+- **SARIF runs stay within GitHub's limits (`src/sarif.mjs`):** at most 25,000 results per run, most severe first, with a run-level notification and a stderr warning when results are left out; rule descriptions are capped at 1,024 characters and tags at 20. `buildSarifLog()` refuses custom rule ids that don't match the policy loader's pattern.
 
 ### Changed
 - **`mcp-guard scan` refuses extra file arguments without `--format sarif` (`bin/mcp-guard.mjs`):** before, `scan a.json b.json` scanned only `a.json` and silently ignored the rest; it now exits `2` and says to use `--format sarif` for several files.
