@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-30
+
+### Fixed
+- **The published package lost its `mcp-guard` command (`package.json`):** npm 11 removes a `bin` entry whose path starts with `./`, so `@4sails/mcp-guard@1.1.1` was staged on npm without its CLI and every `npx -y @4sails/mcp-guard` command would fail. The bin path is now `bin/mcp-guard.mjs`, and `npm run check` refuses a `./` or absolute bin path.
+
 ## [1.1.1] - 2026-12-16
 
 Public-launch hardening patch addressing all 5 code blockers from the pre-launch audit.
