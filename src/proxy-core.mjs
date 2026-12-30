@@ -3,7 +3,7 @@
  * Centralizes option normalization, audit recording, sanitized telemetry, pending-call correlation,
  * and bounded per-session PII vault isolation (LRU + TTL).
  */
-import { createToolPinGuard, defaultServerId } from "./tool-pin.mjs";
+import { createToolPinGuard, defaultServerId, ensureLockfileSalt } from "./tool-pin.mjs";
 import { buildAuditEntry, createAuditLogger } from "./audit.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 
@@ -260,6 +260,7 @@ export function formatToolPinEvent(event) {
     event.fields ? `fields=${event.fields.map(sanitizeLogToken).join(",")}` : null,
     event.findings ? `findings=${event.findings.map(sanitizeLogToken).join(",")}` : null,
     event.error ? `error=${sanitizeLogToken(event.error)}` : null,
+    typeof event.count === "number" ? `count=${event.count}` : null,
   ].filter(Boolean);
   return parts.join(" ");
 }
@@ -272,9 +273,12 @@ export function formatToolPinEvent(event) {
  */
 export function buildToolGuard(toolPinning, source, logLine) {
   if (!toolPinning || !toolPinning.lockfile) return null;
+  // The default id is keyed with the lockfile's salt (created on first use).
+  const serverId = toolPinning.serverId ?? defaultServerId(source, { salt: ensureLockfileSalt(toolPinning.lockfile) });
   return createToolPinGuard({
     lockfile: toolPinning.lockfile,
-    serverId: toolPinning.serverId ?? defaultServerId(source),
+    serverId,
+    maxToolsPerList: toolPinning.maxToolsPerList,
     mode: toolPinning.mode ?? "block",
     firstUse: toolPinning.firstUse ?? "trust",
     poisoning: toolPinning.poisoning ?? "block",

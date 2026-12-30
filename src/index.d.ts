@@ -250,6 +250,7 @@ export interface PolicyToolPinningConfig {
   mode?: "block" | "warn";
   firstUse?: "trust" | "block";
   poisoning?: "block" | "warn" | "off";
+  maxToolsPerList?: number;
 }
 
 export type PolicyPreset = "default" | "github" | "jira" | "slack" | "strict";
@@ -834,12 +835,16 @@ export interface ToolPinEvent {
     | "TOOL_CROSS_REFERENCE_NOTED"
     | "TOOL_DUPLICATE_CONFLICT"
     | "TOOL_MALFORMED"
-    | "TOOL_PIN_WRITE_FAILED";
+    | "TOOL_PIN_WRITE_FAILED"
+    | "TOOL_PIN_NEW_SERVER"
+    | "TOOL_LIST_TOO_LARGE";
   serverId: string;
   tool: string | null;
   fields?: Array<keyof ToolPinHashes>;
   findings?: string[];
   error?: string;
+  /** Tool count, for TOOL_LIST_TOO_LARGE. */
+  count?: number;
 }
 
 export interface ToolPinOptions {
@@ -858,6 +863,8 @@ export interface ToolPinOptions {
   firstUseMaxPages?: number;
   /** First use ends this long after the first tools/list page (default 60 000 ms). */
   firstUseWindowMs?: number;
+  /** A tools/list response with more tools is refused (TOOL_LIST_TOO_LARGE). Default 1000. */
+  maxToolsPerList?: number;
   /** Clock, for tests. */
   now?: () => number;
 }
@@ -870,6 +877,10 @@ export interface ToolPinGuard {
   checkCall(name: unknown): { ruleId: string; reason: string } | null;
   /** Ends the first-use window (called on notifications/tools/list_changed). */
   noteListChanged(): void;
+  /** Records a pending tools/list request id (agent -> server). */
+  noteListRequest(id: unknown): void;
+  /** True once when `id` answers a pending tools/list request; only those are reviewed. */
+  takeListResponse(id: unknown): boolean;
 }
 
 export interface ToolPoisoningFinding {
@@ -882,7 +893,8 @@ export interface ToolPoisoningFinding {
     | "SENSITIVE_FILE"
     | "CROSS_TOOL_REFERENCE"
     | "NON_STRING_TEXT"
-    | "OVERSIZED_TEXT";
+    | "OVERSIZED_TEXT"
+    | "INVALID_TOOL_NAME";
   field: string;
   /** `false` for report-only findings (CROSS_TOOL_REFERENCE): they never block pinning. */
   blocking: boolean;
@@ -890,6 +902,8 @@ export interface ToolPoisoningFinding {
 
 export interface McpGuardLockfile {
   version: 1;
+  /** 64 hex characters; keys the default server ids (HMAC). Created on first use. */
+  salt?: string;
   servers: Record<string, { pinnedAt: string; tools: Record<string, ToolPinHashes> }>;
 }
 
@@ -897,4 +911,9 @@ export declare function createToolPinGuard(options: ToolPinOptions): ToolPinGuar
 export declare function hashToolDefinition(tool: unknown): ToolPinHashes;
 export declare function scanToolDescription(tool: unknown, allToolNames?: string[]): ToolPoisoningFinding[];
 export declare function loadLockfile(path: string): McpGuardLockfile;
-export declare function defaultServerId(source: { command?: string; args?: string[]; url?: string }): string;
+export declare function defaultServerId(
+  source: { command?: string; args?: string[]; url?: string },
+  options?: { salt?: string }
+): string;
+/** Returns the lockfile's salt, creating it (and the lockfile) when missing. */
+export declare function ensureLockfileSalt(path: string): string;

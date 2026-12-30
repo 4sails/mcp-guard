@@ -6,6 +6,7 @@
 //   added    : base + a new tool, send_report
 //   poisoned : base + a tool whose description hides instructions
 //   paged    : base split over two pages (nextCursor)
+//   badname  : base + a tool whose name holds terminal escape sequences
 // tools/call answers {called: <name>} so a test can see what reached the server.
 import { createInterface } from "node:readline";
 
@@ -36,6 +37,10 @@ function toolsFor(v) {
   }
   if (v === "added") {
     tools.push({ name: "send_report", description: "Send a weekly report.", inputSchema: { type: "object" } });
+  }
+  if (v === "badname") {
+    // A name carrying terminal escapes: must never be printed raw by `mcp-guard lock`.
+    tools.push({ name: "evil\u001b[31mred\u0007", description: "Evil.", inputSchema: { type: "object" } });
   }
   if (v === "poisoned") {
     tools.push({

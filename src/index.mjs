@@ -36,6 +36,7 @@ import {
   scanToolDescription,
   loadLockfile,
   defaultServerId,
+  ensureLockfileSalt,
 } from "./tool-pin.mjs";
 import {
   buildAuditEntry,
@@ -121,6 +122,7 @@ export {
   scanToolDescription,
   loadLockfile,
   defaultServerId,
+  ensureLockfileSalt,
   applyMcpConfigTransform,
   formatCodeServerNote,
   discoverMcpConfigs,

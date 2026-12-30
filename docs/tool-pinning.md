@@ -45,10 +45,12 @@ The whole tool object is pinned, as three SHA-256 hashes of canonical JSON (key 
 The tool `name` is the key. The lockfile holds hashes and server ids only, never descriptions. It is written atomically with mode 0600, and concurrent proxies merge their writes safely.
 
 Servers are identified by `--server-id`. `wrap --lockfile` uses each server's name in your client config. Without an id, mcp-guard derives one from the upstream:
-- for stdio, a hash of the command line;
-- for HTTP, the origin plus a hash of the path and query (`http:https://mcp.example.com#1a2b…`).
+- for stdio, a keyed hash of the command line;
+- for HTTP, the origin plus a keyed hash of the path and query (`http:https://mcp.example.com#1a2b…`); userinfo is dropped.
 
-A URL path or query can carry an API key, so it is never written to the lockfile or logs in the clear. The id is never the name the server reports about itself, because a rug-pulling server could change that name to look like a new server.
+The hashes are HMACs with a random salt stored in the lockfile (`"salt"`, created on first use). A URL path or query can carry an API key, so it is never written to the lockfile or logs in the clear, and the id cannot be tested offline against guesses of a short key.
+
+When a server id is trusted for the first time, mcp-guard writes `tool_pin=TOOL_PIN_NEW_SERVER server=<id>` to stderr. Rotating a key in the URL, or changing the command line, gives a new id and therefore first-use trust again, and that line makes it visible. The id is never the name the server reports about itself, because a rug-pulling server could change that name to look like a new server.
 
 If the lockfile cannot be written (read-only folder, permissions, another process holding it), the tools that would have been pinned are **refused** with `TOOL_PIN_WRITE_FAILED` and first use ends. An unsaved pin would otherwise make every later session "first use" again.
 
@@ -56,7 +58,9 @@ If the lockfile cannot be written (read-only folder, permissions, another proces
 
 `firstUse` decides what happens for a server that has no pins yet:
 
-- **`trust`** (default): the first complete `tools/list` is pinned automatically, including every page of a paginated list. The window also closes early on a repeated `nextCursor`, on `notifications/tools/list_changed`, after 20 pages, or 60 seconds after the first page. After that, nothing is pinned without you.
+- **`trust`** (default): the first complete `tools/list` is pinned automatically, including every page of a paginated list. A page whose `nextCursor` is missing, empty or not a string is the last one. The window also closes early on a repeated `nextCursor`, on `notifications/tools/list_changed`, after 20 pages, or 60 seconds after the first page. After that, nothing is pinned without you.
+
+Only a response to a `tools/list` request the agent actually sent is reviewed and pinned. A `result.tools` array in any other response (a tool result, a ping) is passed on unreviewed and never pinned: clients take their tools from `tools/list` only.
 - **`block`**: nothing is pinned or shown until you approve the tools explicitly with `mcp-guard lock`.
 
 A tool whose description looks poisoned is **never** pinned automatically.
@@ -70,6 +74,8 @@ A tool whose description looks poisoned is **never** pinned automatically.
 | An unpinned tool looks poisoned | removed; calls refused with `TOOL_POISONING_SUSPECTED` | same as `block`, unless `poisoning` is `warn` or `off` |
 | The same name is listed twice with different definitions | both removed; calls refused with `TOOL_DUPLICATE_CONFLICT` | same |
 | `tools/call` with a non-string tool name | refused with `TOOL_NAME_INVALID` | same |
+| A tool name that is empty, over 128 characters, or contains whitespace, control or invisible/format characters, `<` or `>` | removed; calls refused with `TOOL_MALFORMED` | same |
+| A `tools/list` with more than 1,000 tools (`maxToolsPerList`) | the whole list refused with `TOOL_LIST_TOO_LARGE` | same |
 
 - Refused calls get JSON-RPC error `-32002` naming the rule and how to re-approve. They never reach the server.
 - Each event writes a stderr line, `tool_pin=<RULE> server=<id> tool=<name> fields=…`, and the rule ids appear in `--audit-log` entries.
@@ -82,11 +88,11 @@ mcp-guard lock --lockfile ./mcp-guard.lock.json --server-id github --update -- n
 mcp-guard lock --lockfile ./mcp-guard.lock.json --forget github   # or: drop the pins, so the next run is first use
 ```
 
-`lock` starts the stdio server once and pins its full tool list. It prints what changed since the previous pin. It leaves flagged tools out unless you pass `--allow-flagged`. For remote servers, use `--forget` and let the next `http-proxy` run pin them (first use).
+`lock` starts the stdio server once and pins its full tool list. It prints what changed since the previous pin, with control and format characters in server-supplied names escaped (`\u001b`). It leaves flagged tools out unless you pass `--allow-flagged`. For remote servers, use `--forget` and let the next `http-proxy` run pin them (first use).
 
 ## Poisoning rules
 
-These rules check every string and every property name anywhere in the tool: the description, title, input-schema defaults, enums, examples and `const` values, property names, the output schema, annotations and `_meta`. Text over 64 KiB, and description or title fields that are not strings, are flagged too (`OVERSIZED_TEXT`, `NON_STRING_TEXT`). All rules run in linear time.
+These rules check every string and every property name anywhere in the tool, the tool name included: the description, title, input-schema defaults, enums, examples and `const` values, property names, the output schema, annotations and `_meta`. Text over 64 KiB, and description or title fields that are not strings, are flagged too (`OVERSIZED_TEXT`, `NON_STRING_TEXT`). All rules run in linear time.
 
 | Rule | Looks for |
 | --- | --- |
@@ -103,5 +109,6 @@ These are heuristics. They catch the published poisoning patterns, not every pos
 ## Trust model and known limits
 
 - **The policy is trusted input.** `mcp-guard.json` can set `mode: "warn"` or `poisoning: "off"`. A policy file in a cloned repository can therefore weaken pinning for that project. Review project policies the way you review project code, or keep pinning settings on the command line (`wrap --lockfile …`, where flags override the policy).
-- **First-use race across two proxies.** If two proxies for the same server id start their first use at the same moment, each pins what it saw, and the first writer wins per tool. A differing definition from the other one is then caught as drift in the next session, not in this one.
+- **First-use race across two proxies (accepted design).** If two proxies for the same server id start their first use at the same moment, each pins what it saw, and the first writer wins per tool. The losing proxy keeps the hash it saw for the rest of its session. A differing definition is caught as drift in the next session, not in this one.
+- **`EXFIL_URL` is text-only (accepted design).** It never resolves DNS. Private IP literals (10/8, 172.16/12, 192.168/16, 127/8, link-local, ULA) and `.local` / `.localhost` names are exempt, so a public name that resolves to a private address, or a private literal used to reach a tunnel, is not flagged. Scheme-relative (`//host/…`) and backslash (`https:\\host`) spellings are not recognised as URLs.
 - **Not yet pinned:** resources, prompts and the server's `initialize` instructions. Only tools are covered for now.

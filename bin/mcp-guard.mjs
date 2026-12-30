@@ -27,6 +27,7 @@ import {
   DEFAULT_MAX_FRAME_DEPTH,
   loadLockfile,
   defaultServerId,
+  ensureLockfileSalt,
 } from "../src/index.mjs";
 
 const PKG = JSON.parse(
@@ -1124,9 +1125,11 @@ function parseToolPinning(flags, policy, policyPath) {
     mode: pick("--pin-mode", "mode", ["block", "warn"]),
     firstUse: pick("--pin-first-use", "firstUse", ["trust", "block"]),
     poisoning: pick("--poisoning", "poisoning", ["block", "warn", "off"]),
+    maxToolsPerList: fromPolicy.maxToolsPerList,
   };
   try {
     loadLockfile(lockfile);
+    ensureLockfileSalt(lockfile); // so an unwritable lockfile is a clean start-up error
   } catch (err) {
     console.error(`Error: ${err?.message || err}`);
     process.exit(2);
@@ -1157,17 +1160,23 @@ if (cmd === "lock") {
       process.exit(2);
     }
     const upstream = lockArgs.slice(sep + 1);
-    const serverId = getFlagValue(own, "--server-id") ?? defaultServerId({ command: upstream[0], args: upstream.slice(1) });
+    const serverId =
+      getFlagValue(own, "--server-id") ??
+      defaultServerId({ command: upstream[0], args: upstream.slice(1) }, { salt: ensureLockfileSalt(lockfile) });
     const tools = await fetchToolsFromStdioServer(upstream[0], upstream.slice(1));
     const res = pinTools(lockfile, serverId, tools, {
       update: own.includes("--update"),
       allowFlagged: own.includes("--allow-flagged"),
     });
-    console.log(`Pinned ${res.pinned.length} tool(s) for ${serverId} in ${lockfile}: ${res.pinned.join(", ") || "(none)"}`);
-    for (const c of res.changed) console.log(`  changed since the previous pin: ${c.name} (${c.fields.join(", ")})`);
-    for (const r of res.removed) console.log(`  no longer offered, pin removed: ${r}`);
+    // Tool names come from the server: escape control and format characters before printing,
+    // so a name cannot rewrite the terminal (ESC sequences, CR, BEL, bidi overrides).
+    const term = (v) =>
+      String(v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]/gu, (c) => `\\u${c.codePointAt(0).toString(16).padStart(4, "0")}`);
+    console.log(`Pinned ${res.pinned.length} tool(s) for ${term(serverId)} in ${lockfile}: ${res.pinned.map(term).join(", ") || "(none)"}`);
+    for (const c of res.changed) console.log(`  changed since the previous pin: ${term(c.name)} (${c.fields.join(", ")})`);
+    for (const r of res.removed) console.log(`  no longer offered, pin removed: ${term(r)}`);
     for (const f of res.flagged) {
-      console.error(`  ${f.name}: not pinned, its description looks poisoned (${f.rules.join(", ")}). Use --allow-flagged to pin it anyway.`);
+      console.error(`  ${term(f.name)}: not pinned, its definition looks unsafe (${f.rules.join(", ")}). Use --allow-flagged to pin it anyway.`);
     }
     process.exit(0);
   } catch (err) {

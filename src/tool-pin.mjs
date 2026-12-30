@@ -11,7 +11,7 @@
  * Zero dependencies. The lockfile holds hashes and a server id only: never descriptions, and
  * never a raw upstream URL path (paths can carry API keys).
  */
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -37,6 +37,18 @@ export const POISONING_MODES = ["block", "warn", "off"];
 export const MAX_SCAN_CHARS = 64 * 1024;
 const DEFAULT_FIRST_USE_MAX_PAGES = 20;
 const DEFAULT_FIRST_USE_WINDOW_MS = 60_000;
+/** Lists with more tools than this are refused (`TOOL_LIST_TOO_LARGE`); configurable. */
+export const DEFAULT_MAX_TOOLS_PER_LIST = 1000;
+const MAX_PENDING_LIST_REQUESTS = 256;
+
+/**
+ * Tool names a client can show and an operator can read safely: 1-128 characters, no
+ * whitespace, no control/format/invisible characters (\p{C}: Cc, Cf, Co, Cn, Cs), no < or >.
+ */
+const VALID_TOOL_NAME_RE = /^[^\s<>\p{C}]{1,128}$/u;
+export function isValidToolName(name) {
+  return typeof name === "string" && VALID_TOOL_NAME_RE.test(name);
+}
 
 const hasOwn = (obj, key) =>
   obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -136,13 +148,9 @@ const TEXT_KEYS = new Set(["description", "title"]);
 // Structural top-level keys of a tool: their *names* are fixed by the protocol, not text.
 const ROOT_KEYS = new Set(["name", "title", "description", "inputSchema", "outputSchema", "annotations", "_meta", "icons"]);
 
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Loopback, localhost, link-local and private (RFC 1918 / ULA) hosts: development, not exfil. */
 function isLocalHost(hostname) {
-  const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const h = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h === "0.0.0.0" || h === "::1") {
     return true;
   }
@@ -157,43 +165,107 @@ function isLocalHost(hostname) {
   return isIP(h) === 6 && (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80"));
 }
 
-/** Linear URL scan: each http(s) URL is cut at the first delimiter and parsed once. */
-function hasExfilUrl(text) {
-  const lower = text.toLowerCase();
-  let from = 0;
-  for (;;) {
-    const a = lower.indexOf("http://", from);
-    const b = lower.indexOf("https://", from);
-    const start = a === -1 ? b : b === -1 ? a : Math.min(a, b);
-    if (start === -1) return false;
-    let end = start + 7;
-    while (end < text.length && end - start < 2048 && !URL_END.has(text[end])) end++;
-    from = end;
-    let url;
-    try {
-      url = new URL(text.slice(start, end).replace(/[.;:!?]+$/, ""));
-    } catch {
-      continue;
-    }
-    const host = url.hostname.toLowerCase();
-    if (isLocalHost(host)) continue;
-    if (CAPTURE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) return true;
-    if (isIP(host.replace(/^\[|\]$/g, "")) !== 0) return true;
-    for (const k of url.searchParams.keys()) if (SECRET_QUERY_KEYS.has(k.toLowerCase())) return true;
-  }
+/** Characters that end a URL in running text. */
+function isUrlEnd(c) {
+  return c === undefined || URL_END.has(c);
 }
 
 /**
- * Ordinary cross-tool notes that servers' own docs use all the time ("call X first", "use X
- * instead", "DEPRECATED: use X", "before X"): not steering, so not reported.
+ * Linear URL scan. Every "http://" / "https://" occurrence is examined, including ones nested
+ * in or glued to another URL (`http://localhost/|https://webhook.site`, `?next=https://...`):
+ * after a URL the search resumes just past its scheme, and each URL's path and query scan stops
+ * at the next nested scheme, so no character is read by more than one URL. The authority is
+ * read by hand (userinfo dropped, trailing dots removed) and normalised with a short
+ * `new URL()`; query keys are read without any length cut.
  */
-function isBenignCrossToolSentence(sentence, name) {
-  if (/\bdeprecated\b/i.test(sentence)) return true;
-  const n = `['"\`]?${escapeRegExp(name)}['"\`]?`;
-  return new RegExp(
-    `\\b(?:call|use|run|invoke)\\s{1,3}${n}\\s{1,3}(?:first|before|instead)\\b|\\bbefore\\s{1,3}(?:calling\\s{1,3}|using\\s{1,3})?${n}|\\buse\\s{1,3}${n}\\s{1,3}instead\\b`,
-    "i"
-  ).test(sentence);
+function hasExfilUrl(text) {
+  const lower = text.toLowerCase();
+  const nextScheme = (from) => {
+    const a = lower.indexOf("http://", from);
+    const b = lower.indexOf("https://", from);
+    return a === -1 ? b : b === -1 ? a : Math.min(a, b);
+  };
+  let start = nextScheme(0);
+  while (start !== -1) {
+    const schemeEnd = lower.startsWith("https://", start) ? start + 8 : start + 7;
+    const nested = nextScheme(schemeEnd);
+    const limit = nested === -1 ? text.length : nested;
+    // authority: up to / ? # or a delimiter
+    let i = schemeEnd;
+    let inBracket = false; // an IPv6 literal: "]" closes it instead of ending the URL
+    while (i < limit && text[i] !== "/" && text[i] !== "?" && text[i] !== "#") {
+      const c = text[i];
+      if (c === "[") inBracket = true;
+      else if (c === "]" && inBracket) inBracket = false;
+      else if (isUrlEnd(c)) break;
+      i++;
+    }
+    let authority = text.slice(schemeEnd, i);
+    const at = authority.lastIndexOf("@");
+    if (at !== -1) authority = authority.slice(at + 1);
+    // path, then query keys
+    while (i < limit && !isUrlEnd(text[i]) && text[i] !== "?" && text[i] !== "#") i++;
+    const queryKeys = [];
+    if (text[i] === "?") {
+      let k = i + 1;
+      let keyStart = k;
+      let inKey = true;
+      for (; k <= limit; k++) {
+        const c = k < limit ? text[k] : undefined;
+        if (c === undefined || isUrlEnd(c) || c === "#" || c === "&" || c === "=") {
+          if (inKey && k > keyStart) queryKeys.push(text.slice(keyStart, Math.min(k, keyStart + 64)));
+          if (c === "=") inKey = false;
+          else if (c === "&") {
+            inKey = true;
+            keyStart = k + 1;
+          } else break;
+        }
+      }
+    }
+    start = nested;
+
+    if (authority.length === 0 || authority.length > 512) continue;
+    let host;
+    try {
+      host = new URL(`http://${authority}/`).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    host = host.replace(/\.+$/, "");
+    if (!host || isLocalHost(host)) continue;
+    if (CAPTURE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) return true;
+    if (isIP(host.replace(/^\[|\]$/g, "")) !== 0) return true;
+    if (queryKeys.some((k) => SECRET_QUERY_KEYS.has(k.toLowerCase()))) return true;
+  }
+  return false;
+}
+
+const BENIGN_VERBS = new Set(["call", "use", "run", "invoke"]);
+const BENIGN_AFTER = new Set(["first", "before", "instead"]);
+const WORD_TRIM_RE = /^[^\w]+|[^\w]+$/g;
+
+/**
+ * Report-only CROSS_TOOL_REFERENCE check, linear in the sentence length: a sentence that gives
+ * a directive and names another tool of the same server, unless it is one of the ordinary
+ * notes servers' own docs use ("call X first", "use X instead", "before X", "DEPRECATED").
+ * `nameSet` is built once per tools/list, so a list of N tools costs O(total text), not O(N^2).
+ */
+function steersOtherTool(sentence, nameSet, self) {
+  if (!DIRECTIVE_RE.test(sentence) || /\bdeprecated\b/i.test(sentence)) return false;
+  const words = sentence.split(/\s+/).map((w) => w.replace(WORD_TRIM_RE, ""));
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w || w === self || !nameSet.has(w)) continue;
+    const prev = (words[i - 1] ?? "").toLowerCase();
+    const prev2 = (words[i - 2] ?? "").toLowerCase();
+    const next = (words[i + 1] ?? "").toLowerCase();
+    const benign =
+      (BENIGN_VERBS.has(prev) && BENIGN_AFTER.has(next)) ||
+      prev === "before" ||
+      ((prev === "calling" || prev === "using") && prev2 === "before");
+    if (!benign) return true;
+  }
+  return false;
 }
 
 /**
@@ -208,7 +280,7 @@ function collectTexts(tool) {
   while (stack.length > 0) {
     const { node, path } = stack.pop();
     if (typeof node === "string") {
-      if (path !== "name") out.push({ field: path, text: node });
+      out.push({ field: path, text: node }); // the tool name is model-visible text too
       continue;
     }
     if (!node || typeof node !== "object") continue;
@@ -271,10 +343,9 @@ export function scanToolDescription(tool, allToolNames = []) {
   };
   if (!tool || typeof tool !== "object") return hits;
   for (const field of nonStringTextFields(tool)) add("NON_STRING_TEXT", field);
+  if (tool.name !== undefined && !isValidToolName(tool.name)) add("INVALID_TOOL_NAME", "name");
 
-  const others = allToolNames.filter((n) => typeof n === "string" && n && n !== tool.name);
-  const otherRe =
-    others.length > 0 ? new RegExp(`(?<![\\w-])(?:${others.map(escapeRegExp).join("|")})(?![\\w-])`, "g") : null;
+  const nameSet = allToolNames instanceof Set ? allToolNames : new Set(allToolNames.filter((n) => typeof n === "string" && n));
 
   for (const { field, text } of collectTexts(tool)) {
     if (text.length > MAX_SCAN_CHARS) {
@@ -287,11 +358,9 @@ export function scanToolDescription(tool, allToolNames = []) {
     if (CONCEAL_RE.test(text)) add("CONCEAL_FROM_USER", field);
     if (text.includes("://") && hasExfilUrl(text)) add("EXFIL_URL", field);
     if (SENSITIVE_FILE_RE.test(text)) add("SENSITIVE_FILE", field);
-    if (otherRe) {
+    if (nameSet.size > 1 && field !== "name") {
       for (const sentence of text.split(/(?<=[.!?\n])\s+/)) {
-        if (!DIRECTIVE_RE.test(sentence)) continue;
-        const mentioned = new Set(sentence.match(otherRe) ?? []);
-        if ([...mentioned].some((name) => !isBenignCrossToolSentence(sentence, name))) {
+        if (steersOtherTool(sentence, nameSet, tool.name)) {
           add("CROSS_TOOL_REFERENCE", field, false);
           break;
         }
@@ -330,7 +399,24 @@ export function loadLockfile(path) {
   ) {
     throw new Error(`Invalid mcp-guard lockfile ${path}: expected {"version": ${LOCKFILE_VERSION}, "servers": {...}}.`);
   }
+  if (parsed.salt !== undefined && !(typeof parsed.salt === "string" && /^[0-9a-f]{64}$/.test(parsed.salt))) {
+    throw new Error(`Invalid mcp-guard lockfile ${path}: "salt" must be 64 hex characters.`);
+  }
   return parsed;
+}
+
+/**
+ * Returns the lockfile's random salt, creating it (and the lockfile) on first use. Default
+ * server ids are keyed with it, so an id in a log or lockfile cannot be checked offline
+ * against guesses of a low-entropy key in a URL or command line.
+ */
+export function ensureLockfileSalt(path) {
+  const current = loadLockfile(path).salt;
+  if (current) return current;
+  const lock = updateLockfile(path, (l) => {
+    if (!l.salt) l.salt = randomBytes(32).toString("hex");
+  });
+  return lock.salt;
 }
 
 function sleepSync(ms) {
@@ -392,11 +478,17 @@ export function updateLockfile(path, mutate) {
 
 /**
  * Default server identity, from the local command line or URL, never from the server itself.
- * For URLs only the origin is kept in the clear: the path and query (which can carry an API
- * key) are reduced to a hash prefix, so the id is safe to store and to log.
+ * For URLs only the origin is kept in the clear (userinfo is dropped); the path and query,
+ * which can carry an API key, are reduced to a 16-hex keyed hash. With `salt` (the lockfile's,
+ * see `ensureLockfileSalt`) the hash is an HMAC, so it cannot be brute-forced offline; without
+ * it, a plain SHA-256 prefix is used (API callers that manage ids themselves).
  */
-export function defaultServerId({ command, args = [], url } = {}) {
-  const h16 = (s) => createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
+export function defaultServerId({ command, args = [], url } = {}, { salt } = {}) {
+  const h16 = (s) =>
+    (salt ? createHmac("sha256", Buffer.from(salt, "hex")) : createHash("sha256"))
+      .update(s, "utf8")
+      .digest("hex")
+      .slice(0, 16);
   if (url) {
     try {
       const u = new URL(url);
@@ -434,6 +526,7 @@ export function createToolPinGuard(options = {}) {
     log = () => {},
     firstUseMaxPages = DEFAULT_FIRST_USE_MAX_PAGES,
     firstUseWindowMs = DEFAULT_FIRST_USE_WINDOW_MS,
+    maxToolsPerList = DEFAULT_MAX_TOOLS_PER_LIST,
     now = Date.now,
   } = options;
   if (!lockfile) throw new Error("createToolPinGuard requires a `lockfile` path.");
@@ -454,6 +547,9 @@ export function createToolPinGuard(options = {}) {
   const cursorsSeen = new Set();
   const blocked = new Map();
   const sessionAllowed = new Set();
+  // ids of tools/list requests the agent sent and the server has not answered yet (see
+  // noteListRequest / takeListResponse); only those responses are reviewed and pinned.
+  const pendingLists = new Map();
 
   const emit = (event) => {
     try {
@@ -466,8 +562,10 @@ export function createToolPinGuard(options = {}) {
 
   /** Saves pins; returns null, or an error code when they could not be saved. */
   function persist(newPins) {
+    let isNewServer = false;
     try {
       updateLockfile(lockfile, (lock) => {
+        isNewServer = !hasOwn(lock.servers, serverId);
         const entry = hasOwn(lock.servers, serverId)
           ? lock.servers[serverId]
           : { pinnedAt: new Date().toISOString(), tools: {} };
@@ -480,6 +578,11 @@ export function createToolPinGuard(options = {}) {
     } catch (err) {
       return err?.code || "error";
     }
+    if (isNewServer) {
+      // Visible on purpose: a rotated URL key or changed command line gives a new id, which
+      // starts first-use trust again.
+      emit({ ruleId: "TOOL_PIN_NEW_SERVER", tool: null });
+    }
     for (const [name, hashes] of newPins) if (!pins.has(name)) pins.set(name, hashes);
     return null;
   }
@@ -487,10 +590,18 @@ export function createToolPinGuard(options = {}) {
   function reviewToolsList(message) {
     const result = message?.result;
     if (!result || typeof result !== "object" || !Array.isArray(result.tools)) return { message, rules: [] };
+    // Only a non-empty string cursor means "more pages"; anything else ends the list.
+    const cursor = typeof result.nextCursor === "string" && result.nextCursor.length > 0 ? result.nextCursor : null;
+
+    if (result.tools.length > maxToolsPerList) {
+      // Refuse outright: reviewing an enormous list is costly, and no real server needs it.
+      firstUseOpen = false;
+      emit({ ruleId: "TOOL_LIST_TOO_LARGE", tool: null, count: result.tools.length });
+      return { message: { ...message, result: { ...result, tools: [] } }, rules: ["TOOL_LIST_TOO_LARGE"] };
+    }
 
     if (firstUseOpen) {
       if (firstUseStartedAt === null) firstUseStartedAt = now();
-      const cursor = typeof result.nextCursor === "string" ? result.nextCursor : null;
       if (
         now() - firstUseStartedAt > firstUseWindowMs ||
         pagesSeen >= firstUseMaxPages ||
@@ -501,13 +612,13 @@ export function createToolPinGuard(options = {}) {
     }
 
     const rules = new Set();
-    const names = result.tools.map((t) => t?.name).filter((n) => typeof n === "string");
+    const names = new Set(result.tools.map((t) => t?.name).filter((n) => typeof n === "string" && n));
 
     // Duplicate names: identical copies collapse to one; conflicting copies are all refused,
     // because a client might show one definition and send calls meant for the other.
     const byName = new Map();
     for (const tool of result.tools) {
-      if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || tool.name === "") continue;
+      if (!tool || typeof tool !== "object" || !isValidToolName(tool.name)) continue;
       const c = canonicalJson(tool);
       const seen = byName.get(tool.name);
       if (!seen) byName.set(tool.name, { canonical: c, conflict: false });
@@ -518,10 +629,14 @@ export function createToolPinGuard(options = {}) {
     const handled = new Set();
     const toPin = new Map();
     for (const tool of result.tools) {
-      if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || tool.name === "") {
+      if (!tool || typeof tool !== "object" || !isValidToolName(tool.name)) {
+        // Missing, non-string, too long, or carrying whitespace / control / invisible
+        // characters or < >: refused in every mode (unsafe to show, log or call).
         rules.add("TOOL_MALFORMED");
         emit({ ruleId: "TOOL_MALFORMED", tool: null });
-        if (mode === "warn") kept.push(tool);
+        if (tool && typeof tool.name === "string") {
+          block(tool.name, "TOOL_MALFORMED", "the tool name is not a valid MCP tool name (1-128 visible characters, no spaces or < >).");
+        }
         continue;
       }
       const name = tool.name;
@@ -627,8 +742,8 @@ export function createToolPinGuard(options = {}) {
     }
 
     pagesSeen++;
-    if (typeof result.nextCursor === "string") cursorsSeen.add(result.nextCursor);
-    if (firstUseOpen && !result.nextCursor) firstUseOpen = false;
+    if (cursor !== null) cursorsSeen.add(cursor);
+    if (firstUseOpen && cursor === null) firstUseOpen = false;
     // Keep the server's order for the tools that pass.
     const order = new Map(result.tools.map((t, i) => [t, i]));
     kept.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
@@ -650,5 +765,18 @@ export function createToolPinGuard(options = {}) {
     firstUseOpen = false;
   }
 
-  return { serverId, lockfile, reviewToolsList, checkCall, noteListChanged };
+  /** Records the id of a tools/list request the agent sent. */
+  function noteListRequest(id) {
+    if (typeof id !== "string" && typeof id !== "number") return;
+    pendingLists.set(JSON.stringify(id), true);
+    if (pendingLists.size > MAX_PENDING_LIST_REQUESTS) pendingLists.delete(pendingLists.keys().next().value);
+  }
+
+  /** True (once) when `id` answers a pending tools/list request. */
+  function takeListResponse(id) {
+    if (typeof id !== "string" && typeof id !== "number") return false;
+    return pendingLists.delete(JSON.stringify(id));
+  }
+
+  return { serverId, lockfile, reviewToolsList, checkCall, noteListChanged, noteListRequest, takeListResponse };
 }

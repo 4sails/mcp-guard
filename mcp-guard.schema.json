@@ -202,6 +202,12 @@
           "enum": ["block", "warn", "off"],
           "default": "block",
           "description": "What to do with unpinned tools whose descriptions look poisoned (hidden instructions, invisible Unicode, exfil URLs, ...). They are never pinned automatically."
+        },
+        "maxToolsPerList": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "A tools/list response with more tools than this is refused (TOOL_LIST_TOO_LARGE)."
         }
       }
     }

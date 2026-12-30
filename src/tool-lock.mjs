@@ -6,7 +6,14 @@
  */
 import { spawn } from "node:child_process";
 import { createFrameParser, encodeFrame, resolveSpawnSpec } from "./proxy.mjs";
-import { canonicalJson, hashToolDefinition, loadLockfile, scanToolDescription, updateLockfile } from "./tool-pin.mjs";
+import {
+  canonicalJson,
+  hashToolDefinition,
+  isValidToolName,
+  loadLockfile,
+  scanToolDescription,
+  updateLockfile,
+} from "./tool-pin.mjs";
 
 const hasOwn = (obj, key) =>
   obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -95,6 +102,10 @@ export function pinTools(lockfile, serverId, tools, { update = false, allowFlagg
   const definitions = new Map();
   for (const tool of tools) {
     if (!tool || typeof tool.name !== "string" || !tool.name) continue;
+    if (!isValidToolName(tool.name)) {
+      flagged.push({ name: tool.name, rules: ["INVALID_TOOL_NAME"] });
+      continue;
+    }
     const c = canonicalJson(tool);
     const prev = definitions.get(tool.name);
     if (prev === undefined) definitions.set(tool.name, c);
@@ -104,7 +115,7 @@ export function pinTools(lockfile, serverId, tools, { update = false, allowFlagg
     if (definitions.get(name) === null) flagged.push({ name, rules: ["TOOL_DUPLICATE_CONFLICT"] });
   }
   for (const tool of tools) {
-    if (!tool || typeof tool.name !== "string" || !tool.name) continue;
+    if (!tool || typeof tool.name !== "string" || !tool.name || !definitions.has(tool.name)) continue;
     if (definitions.get(tool.name) === null || hasOwn(pinned, tool.name)) continue;
     // Only blocking findings keep a tool out; report-only notes (cross-tool) do not.
     const findings = scanToolDescription(tool, names).filter((f) => f.blocking);

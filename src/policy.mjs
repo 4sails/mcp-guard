@@ -16,7 +16,7 @@ const BUILT_IN_RULE_IDS = new Set([
 const CUSTOM_RULE_ID_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
 
 const ALLOWED_TOP_KEYS = new Set(["$schema", "tools", "redaction", "injection", "toolPinning"]);
-const ALLOWED_TOOL_PINNING_KEYS = new Set(["lockfile", "serverId", "mode", "firstUse", "poisoning"]);
+const ALLOWED_TOOL_PINNING_KEYS = new Set(["lockfile", "serverId", "mode", "firstUse", "poisoning", "maxToolsPerList"]);
 const TOOL_PINNING_ENUMS = {
   mode: ["block", "warn"],
   firstUse: ["trust", "block"],
@@ -423,6 +423,13 @@ export function validatePolicy(raw) {
         }
         tp[key] = raw.toolPinning[key];
       }
+    }
+    if (raw.toolPinning.maxToolsPerList !== undefined) {
+      const n = raw.toolPinning.maxToolsPerList;
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error('Invalid policy: "toolPinning.maxToolsPerList" must be an integer >= 1.');
+      }
+      tp.maxToolsPerList = n;
     }
     normalized.toolPinning = tp;
   }

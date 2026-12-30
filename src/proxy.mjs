@@ -641,6 +641,9 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     // Tools added after this are "new", never first use (first-use trust ends here).
     guard.noteListChanged?.();
   }
+  if (direction === "agent->mcp" && typeof parsed.method === "string" && parsed.method.trim().toLowerCase() === "tools/list") {
+    guard.noteListRequest?.(parsed.id);
+  }
   if (direction === "agent->mcp" && isToolsCallMethod(parsed.method)) {
     // A non-string name is refused too: never forwarded past the guard (TOOL_NAME_INVALID).
     const denial = guard.checkCall(parsed.params?.name);
@@ -665,7 +668,10 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
       };
     }
   }
-  if (direction === "mcp->agent" && Array.isArray(parsed.result?.tools)) {
+  // Only an answer to a pending tools/list request is a tool list. Any other response that
+  // happens to carry result.tools (a tools/call result, a ping) is passed on unreviewed and
+  // never pinned: clients take their tools from tools/list only.
+  if (direction === "mcp->agent" && Array.isArray(parsed.result?.tools) && guard.takeListResponse?.(parsed.id) !== false) {
     const reviewed = guard.reviewToolsList(parsed);
     const res = inspectSingleJsonRpcMessageInner(reviewed.message, direction, options);
     return { ...res, policyRules: [...res.policyRules, ...reviewed.rules] };
