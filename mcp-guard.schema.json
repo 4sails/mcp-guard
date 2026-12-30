@@ -72,7 +72,12 @@
         "redactOutboundPii": {
           "type": "boolean",
           "default": false,
-          "description": "Also redact PII on outbound agent -> MCP tool arguments (secrets are always redacted)."
+          "description": "Also redact PII on outbound agent -> MCP tool arguments. Off by default."
+        },
+        "rewriteOutboundSecrets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send outbound tools/call requests that contain a secret (or an mcp-guard [REDACTED:...] placeholder) with the secret replaced by a placeholder, instead of blocking them. Off by default because a rewritten argument silently corrupts what the tool writes (files, commits)."
         },
         "pseudonymizePii": {
           "type": "boolean",

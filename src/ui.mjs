@@ -1,10 +1,11 @@
 /**
  * Zero-dependency local Web Dashboard for `@4sails/mcp-guard` (`mcp-guard ui`).
  * Serves a self-contained offline HTML/CSS/JS UI on 127.0.0.1 with strict CSP (no unsafe-inline)
- * and read-only local APIs.
+ * and read-only local APIs. Every request must carry an allowed `Host` (DNS-rebinding defence)
+ * and API requests a same-origin (or absent) `Origin`; see `origin-guard.mjs`.
  */
 import { createServer } from "node:http";
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { runDoctor } from "./doctor.mjs";
 import { summarizeAuditLog } from "./audit.mjs";
 import {
@@ -18,6 +19,10 @@ import {
 import { redactPayload } from "./redact.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import { detectPromptInjection, taintUntrustedPayload } from "./injection.mjs";
+import { createRequestGuard, formatHostForUrl } from "./origin-guard.mjs";
+
+// Read once so the dashboard never shows a stale hard-coded version.
+const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 const MAX_API_BODY_BYTES = 1024 * 1024; // 1 MiB cap for local UI POST endpoints
 const MAX_AUDIT_READ_BYTES = 10 * 1024 * 1024; // 10 MiB tail cap for audit log reads
@@ -42,7 +47,7 @@ function escapeHtml(value) {
 
 function isLoopbackHost(host) {
   const h = String(host || "").trim().toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
 }
 
 function readAuditLogBounded(filePath, maxBytes = MAX_AUDIT_READ_BYTES) {
@@ -414,7 +419,7 @@ loadAudit();
 `;
 
 function renderDashboardHtml(meta) {
-  const safeVersion = escapeHtml(String(meta.version || "1.1.1").replace(/[^0-9A-Za-z._-]/g, ""));
+  const safeVersion = escapeHtml(String(meta.version || PKG_VERSION).replace(/[^0-9A-Za-z._-]/g, ""));
   const safeHost = escapeHtml(meta.host || "127.0.0.1");
   const hostPillClass = isLoopbackHost(meta.host) ? "pill-ok" : "pill-warn";
   const hostPillLabel = isLoopbackHost(meta.host)
@@ -544,9 +549,27 @@ export async function startUiServer(options = {}) {
     homeDir,
     platform,
     env,
-    version = "1.1.1",
+    version = PKG_VERSION,
     stderr = process.stderr,
+    allowedHosts = [],
   } = options;
+
+  let actualPort = port;
+  const guard = createRequestGuard({
+    bindHost: host,
+    getPort: () => actualPort,
+    allowedHosts,
+    originMode: "same-origin",
+  });
+  const refused = new Set();
+  const refuse = (res, status, reason, message) => {
+    if (stderr && !refused.has(reason)) {
+      // Once per reason: enough to diagnose, without letting a hostile page flood the log.
+      refused.add(reason);
+      stderr.write(`[mcp-guard:ui] refused request: ${reason} (further refusals of this kind are not logged)\n`);
+    }
+    sendJson(res, status, { error: message });
+  };
 
   let loadedPolicy = null;
   if (policyPath) {
@@ -557,6 +580,31 @@ export async function startUiServer(options = {}) {
 
   const server = createServer(async (req, res) => {
     const urlPath = (req.url || "/").split("?")[0];
+
+    // Host first, for every route: a rebound page must not even get the HTML (it embeds paths).
+    const hostProblem = guard.checkHost(req);
+    if (hostProblem) {
+      refuse(res, 403, hostProblem, "Forbidden: this host name is not allowed. Open the dashboard via http://127.0.0.1.");
+      return;
+    }
+    const isApi = urlPath.startsWith("/api/");
+    const isRead = req.method === "GET" || req.method === "HEAD";
+    if (isApi || !isRead) {
+      const originProblem = guard.checkOrigin(req);
+      if (originProblem) {
+        refuse(res, 403, originProblem, "Forbidden: cross-origin requests are not allowed.");
+        return;
+      }
+    }
+    if (req.method === "POST") {
+      // Forces a CORS preflight for any cross-site sender (which we never approve), so
+      // "simple" form/text POSTs cannot reach the API even from browsers without Origin.
+      const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      if (ctype !== "application/json") {
+        sendJson(res, 415, { error: "Content-Type must be application/json." });
+        return;
+      }
+    }
 
     try {
       if (req.method === "GET" && (urlPath === "/" || urlPath === "/index.html")) {
@@ -682,12 +730,15 @@ export async function startUiServer(options = {}) {
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const status =
-        typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500
+      const tooDeep = err?.code === "FRAME_TOO_DEEP";
+      const status = tooDeep
+        ? 400
+        : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 500
           ? err.statusCode
           : 500;
-      const clientMessage =
-        status === 413
+      const clientMessage = tooDeep
+        ? "Payload is nested too deeply to inspect."
+        : status === 413
           ? `Request body exceeds ${MAX_API_BODY_BYTES} bytes.`
           : status === 400
             ? "Invalid JSON request body."
@@ -705,8 +756,8 @@ export async function startUiServer(options = {}) {
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const url = `http://${host}:${actualPort}`;
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
+  const url = `http://${formatHostForUrl(host)}:${actualPort}`;
   if (stderr) {
     stderr.write(`[mcp-guard:ui] dashboard=${url} (${isLoopbackHost(host) ? "local-only" : "non-loopback"}, press Ctrl+C to stop)\n`);
   }

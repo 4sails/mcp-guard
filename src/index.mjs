@@ -29,6 +29,7 @@ import {
   resolveSpawnSpec,
   DEFAULT_MAX_FRAME_BYTES,
 } from "./proxy.mjs";
+import { DEFAULT_MAX_FRAME_DEPTH } from "./limits.mjs";
 import {
   buildAuditEntry,
   createAuditLogger,
@@ -55,6 +56,7 @@ import {
   unwrapMcpConfig,
   formatJsonDiff,
   applyMcpConfigTransform,
+  formatCodeServerNote,
 } from "./wrap.mjs";
 import {
   discoverMcpConfigs,
@@ -88,6 +90,7 @@ export {
   inspectFrame,
   resolveSpawnSpec,
   DEFAULT_MAX_FRAME_BYTES,
+  DEFAULT_MAX_FRAME_DEPTH,
   buildAuditEntry,
   createAuditLogger,
   summarizeAuditLog,
@@ -107,6 +110,7 @@ export {
   unwrapMcpConfig,
   formatJsonDiff,
   applyMcpConfigTransform,
+  formatCodeServerNote,
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,

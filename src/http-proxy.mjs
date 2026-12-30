@@ -2,11 +2,17 @@
  * Zero-dependency Streamable HTTP / SSE MCP transport proxy built with `node:http` and `fetch`.
  * Reuses the exact same bidirectional policy (`mcp-guard.json`), secret/PII redaction,
  * taint/block prompt-injection tripwire, and structured JSONL audit core as `src/proxy.mjs`.
+ *
+ * Every request is checked for an allowed `Host` (DNS-rebinding defence) and, when present, an
+ * allowed `Origin` (its own or `--allow-origin`), as the MCP Streamable HTTP transport requires
+ * (`origin-guard.mjs`). Refused requests get 403 and never reach the upstream. `Cookie` is not
+ * forwarded unless `forwardCookies` is set.
  */
 import http from "node:http";
+import { createRequestGuard, formatHostForUrl } from "./origin-guard.mjs";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
-import { inspectFrame, DEFAULT_MAX_FRAME_BYTES } from "./proxy.mjs";
+import { inspectFrame, isPreExecutionBlock, DEFAULT_MAX_FRAME_BYTES } from "./proxy.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import {
   resolveInspectOptions,
@@ -196,11 +202,12 @@ function resolveTargetUrl(upstreamBase, reqUrl) {
   return target;
 }
 
-function filterRequestHeaders(rawHeaders) {
+function filterRequestHeaders(rawHeaders, { forwardCookies = false } = {}) {
   const out = {};
   for (const [k, v] of Object.entries(rawHeaders || {})) {
     const lower = k.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower) || v === undefined) continue;
+    if (lower === "cookie" && !forwardCookies) continue;
     out[k] = Array.isArray(v) ? v.join(", ") : String(v);
   }
   return out;
@@ -289,6 +296,19 @@ export async function startHttpProxy(options = {}) {
   const auditLog = options.auditLog ?? null;
   const onAuditEntry = options.onAuditEntry ?? null;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+
+  let actualPort = port;
+  const guard = createRequestGuard({
+    bindHost: host,
+    getPort: () => actualPort,
+    allowedHosts: options.allowedHosts ?? [],
+    allowedOrigins: options.allowedOrigins ?? [],
+    originMode: "own",
+  });
+  // Browser cookies for 127.0.0.1 belong to whatever else runs locally; never hand them to a
+  // remote MCP server unless asked to.
+  const forwardCookies = options.forwardCookies === true;
+  const refusedReasons = new Set();
 
   const baseInspectOpts = resolveInspectOptions(options, { pseudonymizer: null });
   const explicitPseudonymizer = options.pseudonymizer ?? null;
@@ -420,7 +440,7 @@ export async function startHttpProxy(options = {}) {
 
         recordAudit("mcp->agent", inspected, correlated.method, correlated.tool, latencyMs);
 
-        if (inspected.findings.length > 0 || inspected.injectionAlerts.length > 0) {
+        if (inspected.findings.length > 0 || inspected.injectionAlerts.length > 0 || isPreExecutionBlock(inspected.action)) {
           logStderr(
             `dir=mcp->agent transport=sse action=${inspected.action} scrubbed=${inspected.findings.length} injection_alerts=${inspected.injectionAlerts.length}`
           );
@@ -464,6 +484,30 @@ export async function startHttpProxy(options = {}) {
   const server = http.createServer(async (req, res) => {
     const reqUrl = req.url || "/";
 
+    const refusal = guard.checkHost(req) ?? guard.checkOrigin(req);
+    if (refusal) {
+      if (!refusedReasons.has(refusal)) {
+        // Logged once per reason, without header values (they are attacker-controlled).
+        refusedReasons.add(refusal);
+        logStderr(`refused=${refusal} (use --allow-host / --allow-origin if this client is legitimate; further refusals of this kind are not logged)`);
+      }
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message:
+              refusal === "host_not_allowed"
+                ? "Forbidden: Host not allowed by mcp-guard."
+                : "Forbidden: Origin not allowed by mcp-guard.",
+          },
+        })
+      );
+      return;
+    }
+
     // Built-in readiness endpoint (never exposes query strings or auth headers)
     if (req.method === "GET" && reqUrl === "/_mcp-guard/health") {
       const body = JSON.stringify({
@@ -476,7 +520,7 @@ export async function startHttpProxy(options = {}) {
     }
 
     const targetUrl = resolveTargetUrl(upstreamBase, reqUrl);
-    const forwardHeaders = filterRequestHeaders(req.headers);
+    const forwardHeaders = filterRequestHeaders(req.headers, { forwardCookies });
     const reqSessionId = getHeaderSessionId(req);
     const sessionCtx = resolveSessionContext(reqSessionId);
 
@@ -514,14 +558,26 @@ export async function startHttpProxy(options = {}) {
 
         recordAudit("agent->mcp", inbound, inbound.method, inbound.tool, latencyMs);
 
-        if (inbound.findings.length > 0 || inbound.policyRules.length > 0 || inbound.unparseable) {
+        if (
+          inbound.findings.length > 0 ||
+          inbound.policyRules.length > 0 ||
+          inbound.unparseable ||
+          isPreExecutionBlock(inbound.action)
+        ) {
           logStderr(
             `dir=agent->mcp method=${sanitizeLogToken(inbound.method)} tool=${sanitizeLogToken(inbound.tool)} action=${inbound.action} scrubbed=${inbound.findings.length}`
           );
         }
 
         // Pre-execution policy block (single request or all-denied batch): reply directly without touching upstream
-        if (inbound.action === "policy_denied" || (inbound.output === null && inbound.repliesToClient.length > 0)) {
+        if (
+          isPreExecutionBlock(inbound.action) ||
+          (inbound.output === null && inbound.repliesToClient.length > 0)
+        ) {
+          // A refused agent answer to a server request: the server still gets an error for it.
+          for (const reply of inbound.repliesToUpstream) {
+            await sendUpstreamReply(targetUrl, forwardHeaders, reply);
+          }
           if (inbound.repliesToClient.length > 0) {
             const payload = inbound.isBatch
               ? `[${inbound.repliesToClient.join(",")}]`
@@ -538,7 +594,7 @@ export async function startHttpProxy(options = {}) {
         if (sessionCtx.pendingCalls) {
           if (inbound.isBatch && Array.isArray(inbound.batchItems)) {
             for (const item of inbound.batchItems) {
-              if (item.action !== "policy_denied") {
+              if (!isPreExecutionBlock(item.action)) {
                 sessionCtx.pendingCalls.remember(item.id, item.method, item.tool);
               }
             }
@@ -610,7 +666,7 @@ export async function startHttpProxy(options = {}) {
 
         recordAudit("mcp->agent", outbound, correlated.method, correlated.tool, outLatencyMs);
 
-        if (outbound.findings.length > 0 || outbound.injectionAlerts.length > 0) {
+        if (outbound.findings.length > 0 || outbound.injectionAlerts.length > 0 || isPreExecutionBlock(outbound.action)) {
           logStderr(
             `dir=mcp->agent method=${sanitizeLogToken(correlated.method)} tool=${sanitizeLogToken(correlated.tool)} action=${outbound.action} scrubbed=${outbound.findings.length} injection_alerts=${outbound.injectionAlerts.length}`
           );
@@ -684,6 +740,7 @@ export async function startHttpProxy(options = {}) {
         const t1 = performance.now();
         const outbound = inspectFrame(upstreamBody, "mcp->agent", sessionCtx.inspectOpts);
         recordAudit("mcp->agent", outbound, outbound.method, outbound.tool, performance.now() - t1);
+        if (isPreExecutionBlock(outbound.action)) logStderr(`dir=mcp->agent action=${outbound.action}`);
         copySafeResponseHeaders(upstreamRes.headers, res);
         res.writeHead(upstreamRes.status);
         res.end(outbound.output ?? "");
@@ -706,6 +763,7 @@ export async function startHttpProxy(options = {}) {
           const t1 = performance.now();
           const outbound = inspectFrame(text, "mcp->agent", sessionCtx.inspectOpts);
           recordAudit("mcp->agent", outbound, outbound.method, outbound.tool, performance.now() - t1);
+          if (isPreExecutionBlock(outbound.action)) logStderr(`dir=mcp->agent action=${outbound.action}`);
           res.writeHead(upstreamRes.status);
           res.end(outbound.output ?? "");
           return;
@@ -760,8 +818,8 @@ export async function startHttpProxy(options = {}) {
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const url = `http://${host}:${actualPort}`;
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
+  const url = `http://${formatHostForUrl(host)}:${actualPort}`;
   logStderr(`listening=${url} upstream=${upstreamBase.origin}${upstreamBase.pathname}`);
 
   let closePromise = null;

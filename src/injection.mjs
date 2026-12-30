@@ -3,6 +3,7 @@
  * for untrusted external text (Jira comments, Slack Connect messages, PR descriptions)
  * entering coding-agent contexts.
  */
+import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError } from "./limits.mjs";
 
 export const SEVERITY_RANK = Object.freeze({
   low: 1,
@@ -149,7 +150,8 @@ export function detectPromptInjection(value, options = {}) {
   const alerts = [];
   const ancestors = new WeakSet();
 
-  function walk(node, path) {
+  function walk(node, path, depth = 0) {
+    if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
     if (typeof node === "string") {
       const hits = scanStringAlerts(node, minRank);
       for (let i = 0; i < hits.length; i++) {
@@ -167,7 +169,7 @@ export function detectPromptInjection(value, options = {}) {
     try {
       if (Array.isArray(node)) {
         for (let idx = 0; idx < node.length; idx++) {
-          walk(node[idx], `${path}[${idx}]`);
+          walk(node[idx], `${path}[${idx}]`, depth + 1);
         }
         return;
       }
@@ -177,7 +179,7 @@ export function detectPromptInjection(value, options = {}) {
         for (let i = 0; i < keyHits.length; i++) {
           alerts.push({ ...keyHits[i], path: keyPath, inKey: true });
         }
-        walk(v, keyPath);
+        walk(v, keyPath, depth + 1);
       }
     } finally {
       ancestors.delete(node);
@@ -233,6 +235,7 @@ export function taintUntrustedPayload(value, options = {}) {
     value.jsonrpc === "2.0";
 
   function walk(node, path, depth) {
+    if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
     if (typeof node === "string") {
       const hits = scanStringAlerts(node, minRank);
       if (hits.length === 0) return node;

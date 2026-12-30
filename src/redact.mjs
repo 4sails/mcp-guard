@@ -5,6 +5,9 @@
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
+import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError } from "./limits.mjs";
+
+export { DEFAULT_MAX_FRAME_DEPTH, measureJsonDepth } from "./limits.mjs";
 
 const ALLOWED_REGEX_FLAGS = new Set(["g", "i", "m", "s", "u"]);
 const REDOS_PROBES = [
@@ -798,6 +801,7 @@ export function redactPayload(value, options = {}) {
     value.jsonrpc === "2.0";
 
   function walk(node, path, depth, contextKey) {
+    if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
     if (normalized.skipPathSet && path && normalized.skipPathSet.has(path)) {
       return node;
     }

@@ -191,6 +191,11 @@ export interface PolicyToolsConfig {
 export interface PolicyRedactionConfig {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -202,6 +207,11 @@ export interface PolicyRedactionConfig {
 export interface RawPolicyRedactionConfig {
   redactPii?: boolean;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   rehydrateOutboundPii?: boolean | string[];
   allowEmailDomains?: string[];
@@ -250,7 +260,19 @@ export interface PolicyDecision {
 
 export interface InspectFrameOptions {
   redactPii?: boolean;
+  /**
+   * Used when neither `redactPii` nor the policy (`redaction.redactPii`, `pseudonymizePii`,
+   * `rehydrateOutboundPii`) chooses: `false` is what `--default-no-pii` sets. Default `true`.
+   */
+  defaultRedactPii?: boolean;
+  /** Frames nested deeper than this are refused (JSON-RPC -32005), never walked. Default 256. */
+  maxFrameDepth?: number;
   redactOutboundPii?: boolean;
+  /**
+   * Send outbound `tools/call` requests that contain a secret (or an mcp-guard placeholder)
+   * with the secret replaced, instead of blocking them with JSON-RPC error -32004. Default `false`.
+   */
+  rewriteOutboundSecrets?: boolean;
   pseudonymizePii?: boolean;
   pseudonymizer?: PiiPseudonymizer | null;
   rehydrateOutboundPii?: boolean | string[];
@@ -266,7 +288,17 @@ export interface InspectFrameOptions {
 }
 
 export interface InspectFrameResult {
-  action: "ignore" | "forward" | "replace" | "drop" | "drop_and_reply" | "tainted" | "policy_denied";
+  action:
+    | "ignore"
+    | "forward"
+    | "replace"
+    | "drop"
+    | "drop_and_reply"
+    | "tainted"
+    | "policy_denied"
+    | "secret_blocked"
+    | "too_deep"
+    | "inspect_failed";
   output: string | null;
   repliesToUpstream: string[];
   repliesToClient: string[];
@@ -364,6 +396,18 @@ export interface HttpProxyOptions extends InspectFrameOptions {
   onAuditEntry?: ((entry: AuditEntry) => void) | null;
   stderr?: Writable;
   fetchImpl?: typeof fetch;
+  /**
+   * Extra `Host` names accepted on any port (e.g. a Docker service name). Loopback names are
+   * always accepted; IP literals are accepted when bound to a non-loopback address.
+   */
+  allowedHosts?: string[];
+  /**
+   * Extra exact browser origins accepted (e.g. `http://localhost:6274` for MCP Inspector).
+   * Only the proxy's own origin is accepted otherwise; requests without `Origin` are accepted.
+   */
+  allowedOrigins?: string[];
+  /** Forward the client's `Cookie` header upstream. Default `false` (stripped). */
+  forwardCookies?: boolean;
 }
 
 export interface HttpProxyHandle {
@@ -379,6 +423,12 @@ export interface WrapConfigOptions {
   wrapperArgs?: string[];
   proxyFlags?: string[];
   servers?: string[] | null;
+  /**
+   * Add `--default-no-pii` (a default that a policy's `redaction.redactPii` overrides) to known
+   * filesystem/git/code servers when `proxyFlags` makes no PII choice (CLI `--keep-pii` turns
+   * this off). Default `true`.
+   */
+  codeServerNoPii?: boolean;
 }
 
 export interface UnwrapConfigOptions {
@@ -396,6 +446,8 @@ export interface WrapConfigResult {
   wrapped: string[];
   alreadyWrapped: string[];
   skipped: WrapSkippedServer[];
+  /** Servers that got `--default-no-pii` because they look like filesystem/git/code servers. */
+  noPiiDefaulted: string[];
   changed: boolean;
 }
 
@@ -411,6 +463,21 @@ export interface UnwrapConfigResult {
 export interface ApplyWrapOptions extends WrapConfigOptions {
   apply?: boolean;
   maskSecrets?: boolean;
+  /**
+   * Folders a symlinked config may point into (default: the config's own folder and the
+   * user's home). A link leading elsewhere is refused on `apply` (`code ===
+   * "SYMLINK_OUTSIDE_ROOT"`) unless `followLinks` is set.
+   */
+  linkRoots?: string[] | null;
+  /** Write through a symlink even when its target is outside `linkRoots`. Default `false`. */
+  followLinks?: boolean;
+  /**
+   * When a file has comments that cannot be kept, rewrite it without them instead of
+   * refusing (`code === "JSONC_COMMENTS_WOULD_BE_LOST"`). Default `false`.
+   */
+  force?: boolean;
+  /** Try to keep comments by editing values in place. Default `true`. */
+  preserveComments?: boolean;
 }
 
 export interface ApplyWrapResult {
@@ -423,8 +490,18 @@ export interface ApplyWrapResult {
   skipped: WrapSkippedServer[];
   changed: boolean;
   applied: boolean;
+  /** The real file behind a symlinked config path, or `null` when the path is not a link. */
+  realPath: string | null;
+  /** `true` when the symlink target lies outside `linkRoots`. */
+  linkOutsideRoots: boolean;
   backupPath: string | null;
   diff: string;
+  /** The file had `//` or block comments (it is read as JSONC). */
+  hasComments: boolean;
+  /** `true` every comment kept, `false` some would be / were dropped (`force`), `null` not applicable. */
+  commentsPreserved: boolean | null;
+  /** How many comments would be / were removed (0 when all are kept). */
+  commentsLost: number;
 }
 
 export interface SpawnSpec {
@@ -522,6 +599,8 @@ export declare function taintUntrustedPayload<T = unknown>(
 ): TaintResult<T>;
 
 export declare const DEFAULT_MAX_FRAME_BYTES: number;
+/** Deepest array/object nesting inspected (256); deeper frames are refused with -32005. */
+export declare const DEFAULT_MAX_FRAME_DEPTH: number;
 
 export declare function createFrameParser(
   onFrame: (frame: ParsedFrame) => void,
@@ -594,6 +673,8 @@ export declare function formatJsonDiff(
   afterText: string,
   label?: string
 ): string;
+/** The note printed for servers that got `--default-no-pii`, or `null` when there are none. */
+export declare function formatCodeServerNote(names: string[] | null | undefined, optOut?: string): string | null;
 export declare function applyMcpConfigTransform(
   filePath: string,
   mode: "wrap" | "unwrap",
@@ -619,6 +700,7 @@ export interface DoctorConfigInspection extends DiscoveredMcpConfig {
   valid: boolean;
   error: string | null;
   serversKey: "mcpServers" | "servers" | null;
+  hasComments: boolean;
   totalServers: number;
   wrapped: string[];
   unwrapped: string[];
@@ -663,6 +745,15 @@ export interface SetupWizardOptions extends DiscoverMcpConfigsOptions {
   output?: Writable;
   wrapperCommand?: string;
   wrapperArgs?: string[];
+  /** Apply the wrap with safe defaults and ask nothing (CLI `--yes`). Default `false`. */
+  assumeYes?: boolean;
+  /**
+   * Whether `input` is a person at a terminal. Defaults to `input.isTTY`. When `false` and
+   * `assumeYes` is not set, the wizard rejects with `code === "SETUP_NOT_INTERACTIVE"`.
+   */
+  interactive?: boolean;
+  /** Keep PII redaction on filesystem/git/code servers (CLI `setup --keep-pii`). Default `false`. */
+  keepPii?: boolean;
 }
 
 export interface SetupWizardResult {
@@ -673,6 +764,8 @@ export interface SetupWizardResult {
     backupPath: string | null;
     wrapped: string[];
   }>;
+  /** Configs that could not be previewed or written; the others were still processed. */
+  failedFiles: Array<{ path: string; error: string }>;
   applied: boolean;
 }
 
@@ -683,6 +776,8 @@ export interface UiServerOptions extends DiscoverMcpConfigsOptions {
   auditLog?: string | null;
   version?: string;
   stderr?: Writable;
+  /** Extra `Host` names the dashboard answers to, on any port (default: loopback names only). */
+  allowedHosts?: string[];
 }
 
 export interface UiServerHandle {

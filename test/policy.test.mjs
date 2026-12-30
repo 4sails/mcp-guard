@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  loadPolicyFile,
   matchGlob,
   validatePolicy,
   evaluateToolCallPolicy,
@@ -156,7 +157,7 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
 
   try {
     const sampleStripe = ["sk", "live", "51N9xVaultAllowedSecretKey1234567890"].join("_");
-    const sampleAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const sampleAws = ["AKIA", "Q7Z2M4K8P1R5T9W3"].join(""); // not AWS's documentation key, which passes outbound on purpose
 
     const reqDeniedTool = JSON.stringify({
       jsonrpc: "2.0",
@@ -187,7 +188,10 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
     });
 
     const { code, stdout, stderr } = await runProxy(
-      ["--policy", policyFile, "--audit-log", auditFile],
+      // --rewrite-outbound-secrets: this test checks that `note` is scrubbed while the allowlisted
+      // `value` passes raw (rewrite mode). By default the whole call is blocked instead; see
+      // test/outbound-secrets.test.mjs.
+      ["--policy", policyFile, "--audit-log", auditFile, "--rewrite-outbound-secrets"],
       [`${reqDeniedTool}\n`, `${reqBadArg}\n`, `${reqAllowed}\n`, `${reqVault}\n`]
     );
 
@@ -221,13 +225,34 @@ test("E2E proxy --policy blocks denied tools & bad args before upstream executio
     // Audit log recorded both policy blocks and zero raw secrets
     const auditText = readFileSync(auditFile, "utf8");
     assert.ok(!auditText.includes("51N9xVaultAllowed"));
-    assert.ok(!auditText.includes("IOSFODNN7EXAMPLE"));
+    assert.ok(!auditText.includes("Q7Z2M4K8P1R5T9W3"));
     const entries = auditText
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l));
     assert.ok(entries.some((e) => e.action === "blocked" && e.rules.includes("POLICY_TOOL_DENIED")));
     assert.ok(entries.some((e) => e.action === "blocked" && e.rules.includes("POLICY_ARG_CONSTRAINT")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadPolicyFile reports a syntax error by line and column, never quoting file text", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-guard-policy-err-"));
+  try {
+    const p = join(dir, "mcp-guard.json");
+    const token = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
+    writeFileSync(p, `{"redaction": {"allowPatterns": ["${token}"] x}}`);
+    assert.throws(
+      () => loadPolicyFile(p),
+      (err) => {
+        assert.match(err.message, /line 1, column \d+/);
+        assert.ok(!err.message.includes("ghp_"), err.message);
+        return true;
+      }
+    );
+    writeFileSync(p, '{ // comments are not JSON\n "tools": {} }');
+    assert.throws(() => loadPolicyFile(p), /line 1, column|comments/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

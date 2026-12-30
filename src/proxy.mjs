@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { redactPayload, redactText } from "./redact.mjs";
+import { PII_RULES, redactPayload, redactText } from "./redact.mjs";
 import { createPiiPseudonymizer } from "./pseudonymize.mjs";
 import {
   detectPromptInjection,
@@ -22,6 +22,7 @@ import {
   createAuditRecorder,
   sanitizeLogToken,
 } from "./proxy-core.mjs";
+import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError, measureJsonDepth } from "./limits.mjs";
 
 const MAX_HEADER_BYTES = 8192;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB DoS cap
@@ -296,6 +297,310 @@ function buildPolicyDeniedError(id, tool, ruleId, reason) {
   };
 }
 
+const PII_RULE_IDS = new Set(PII_RULES.map((r) => r.id));
+
+/**
+ * JSON-RPC method names are case-sensitive, but servers are not always strict about it; match
+ * `tools/call` loosely so `TOOLS/CALL` cannot skip tools.deny or the outbound secret check.
+ */
+function isToolsCallMethod(method) {
+  return typeof method === "string" && method.trim().toLowerCase() === "tools/call";
+}
+
+// Credentials published as examples in official documentation (AWS IAM docs, jwt.io). Agents
+// copy them into READMEs and tests; they unlock nothing, so outbound tool calls carrying them
+// are neither blocked nor rewritten. Exact matches only. Inbound redaction is unchanged.
+const DOCUMENTATION_EXAMPLE_CREDENTIALS = [
+  ["AKIA", "IOSFODNN7EXAMPLE"].join(""),
+  ["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYEXAMPLEKEY"].join("/"),
+  ["je7MtGbClwBF", "2Zp9Utk", "h3yCo8nvbEXAMPLEKEY"].join("/"),
+  [
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ",
+    "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+  ].join("."),
+];
+const DOCUMENTATION_EXAMPLE_PATTERNS = DOCUMENTATION_EXAMPLE_CREDENTIALS.map(
+  (v) => new RegExp(`^${v.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`)
+);
+// mcp-guard's own one-way secret placeholder, as written into redacted tool results.
+const REDACTION_PLACEHOLDER_RE = /\[REDACTED:[A-Za-z0-9_.-]{1,64}\]/;
+const MAX_LISTED_LOCATIONS = 5;
+
+/**
+ * Finds string values under `node` that contain an mcp-guard redaction placeholder. Paths use
+ * the same `a.b[0]` form as `redactPayload` findings so `tools.allowSecretFields` applies.
+ */
+function findPlaceholderPaths(node, path, skipPaths, out, depth = 0) {
+  // No silent depth cut-off (that would let a deep placeholder through): frames are refused
+  // before inspection when deeper than the limit, and this throws if one still gets here.
+  if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
+  if (out.length >= 100) return out;
+  if (skipPaths && path && skipPaths.has(path)) return out;
+  if (typeof node === "string") {
+    const m = REDACTION_PLACEHOLDER_RE.exec(node);
+    if (m) out.push({ path, placeholder: m[0] });
+    return out;
+  }
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => findPlaceholderPaths(item, `${path}[${idx}]`, skipPaths, out, depth + 1));
+    return out;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    findPlaceholderPaths(v, path ? `${path}.${k}` : k, skipPaths, out, depth + 1);
+  }
+  return out;
+}
+
+/**
+ * The error a client gets instead of a silently rewritten tool call. It names the rules and
+ * JSON paths so the agent (and the person) can see what to change; it never contains the
+ * secret or any part of it.
+ */
+function buildOutboundSecretError(id, tool, secretFindings, placeholders) {
+  // A secret used as the tool *name* (path params.name) must not come back through the label.
+  const nameIsSecret = secretFindings.some((f) => f.path === "params.name" || f.path.startsWith("params.name."));
+  const safeTool = tool && !nameIsSecret ? tool : null;
+  const toolLabel = safeTool ? JSON.stringify(safeTool) : "this tool";
+  const rules = [...new Set(secretFindings.map((f) => f.ruleId))];
+  // Ready-to-paste exemption: the field paths as tools.allowSecretFields expects them
+  // (relative to params.arguments when inside it). Paths only, never values.
+  const fields = [
+    ...new Set(
+      [...secretFindings.map((f) => f.path), ...placeholders.map((p) => p.path)]
+        .filter((p) => p && p.startsWith("params.") && !p.startsWith("params.name"))
+        .map((p) => (p.startsWith("params.arguments.") ? p.slice("params.arguments.".length) : p))
+    ),
+  ];
+  const allowSecretFields = safeTool && fields.length > 0 ? { [safeTool]: fields } : null;
+  const parts = [];
+  if (secretFindings.length > 0) {
+    const where = secretFindings
+      .slice(0, MAX_LISTED_LOCATIONS)
+      .map((f) => `${f.ruleId} in ${f.path || "the message"}`)
+      .join(", ");
+    parts.push(`contain a secret (${where})`);
+  }
+  if (placeholders.length > 0) {
+    const where = placeholders
+      .slice(0, MAX_LISTED_LOCATIONS)
+      .map((p) => `${p.placeholder} in ${p.path}`)
+      .join(", ");
+    parts.push(
+      `contain an mcp-guard redaction placeholder (${where}), probably copied from an earlier redacted result; sending it would replace the real value with the placeholder`
+    );
+  }
+  const message =
+    `Blocked by mcp-guard: the arguments of ${toolLabel} ${parts.join(" and ")}. ` +
+    "The call was not sent, so nothing was changed. Keep secrets out of tool arguments " +
+    "(for example, reference an environment variable), edit around redacted values instead of " +
+    "rewriting them, allow the field with tools.allowSecretFields in mcp-guard.json, or start " +
+    "mcp-guard with --rewrite-outbound-secrets to send the call with secrets replaced by placeholders." +
+    (allowSecretFields
+      ? ` To allow exactly these fields for this tool, add to mcp-guard.json: ${JSON.stringify({ tools: { allowSecretFields } })}`
+      : "");
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code: -32004,
+      message,
+      data: {
+        blockedBy: "mcp-guard",
+        reason: "outbound_secret",
+        tool: safeTool,
+        allowSecretFields,
+        rules,
+        paths: [...new Set(secretFindings.map((f) => f.path))],
+        placeholders: placeholders.map((p) => p.path),
+      },
+    },
+  };
+}
+
+/**
+ * The method / tool name as it may appear in audit logs, stderr and pending-call tracking:
+ * secret-scrubbed the same way the -32004 reply scrubs it, so a key used as a tool name never
+ * reaches a log (PII is left alone: tool names like "email_send" are not PII).
+ */
+function safeLabel(value) {
+  if (typeof value !== "string" || value.length === 0) return value;
+  return redactText(value, { redactPii: false }).text;
+}
+
+/** Actions where the message was answered locally and never sent upstream. */
+export function isPreExecutionBlock(action) {
+  return action === "policy_denied" || action === "secret_blocked" || action === "too_deep" || action === "inspect_failed";
+}
+
+function refusalError(id, kind, limit) {
+  const message =
+    kind === "too_deep"
+      ? `Blocked by mcp-guard: the message is nested too deeply (more than ${limit} levels), so it was not inspected or forwarded.`
+      : "Blocked by mcp-guard: the message could not be inspected, so it was not forwarded.";
+  return { jsonrpc: "2.0", id, error: { code: -32005, message, data: { blockedBy: "mcp-guard", reason: kind } } };
+}
+
+const MAX_ENVELOPE_STRING = 1024;
+
+function decodeSmallJsonString(token) {
+  if (token.length > MAX_ENVELOPE_STRING) return null;
+  try {
+    const v = JSON.parse(token);
+    return typeof v === "string" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads only the JSON-RPC envelope (`id`, `method`, `params.name`) of each top-level message
+ * in one linear, non-recursive pass, without building the payload. Used for frames that are
+ * too deep to parse safely: `JSON.parse` of a 16 MiB nested array costs hundreds of MB.
+ * Tolerates invalid JSON (returns whatever envelopes it saw). Returns
+ * `{ isBatch, messages: [{ id, method, tool }] }`.
+ */
+function scanEnvelopes(raw) {
+  const s = String(raw);
+  // Only the top levels matter for the envelope (message object, its params object): deeper
+  // nesting is just counted, so a 16 MiB run of brackets costs no memory.
+  const MAX_TRACKED = 4;
+  const stack = []; // { type: "o" | "a", key, expectKey }
+  let untracked = 0;
+  const messages = [];
+  let isBatch = false;
+  let cur = null;
+  let curDepth = -1;
+
+  const assign = (value) => {
+    if (!cur) return;
+    const top = stack[stack.length - 1];
+    if (stack.length === curDepth && top?.type === "o") {
+      if (top.key === "id" && (typeof value === "string" || typeof value === "number")) cur.id = value;
+      if (top.key === "method" && typeof value === "string") cur.method = value;
+    } else if (
+      stack.length === curDepth + 1 &&
+      top?.type === "o" &&
+      stack[curDepth - 1]?.key === "params" &&
+      top.key === "name" &&
+      typeof value === "string"
+    ) {
+      cur.tool = value;
+    }
+  };
+
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === " " || c === "\t" || c === "\n" || c === "\r") continue;
+    if (c === "{" || c === "[") {
+      if (untracked > 0 || stack.length >= MAX_TRACKED) {
+        untracked++;
+        continue;
+      }
+    } else if ((c === "}" || c === "]") && untracked > 0) {
+      untracked--;
+      continue;
+    }
+    const top = untracked > 0 ? null : stack[stack.length - 1];
+    if (c === "{" || c === "[") {
+      if (stack.length === 0 && c === "[") isBatch = true;
+      stack.push({ type: c === "{" ? "o" : "a", key: null, expectKey: c === "{" });
+      if (c === "{" && stack.length === (isBatch ? 2 : 1)) {
+        cur = { id: null, method: null, tool: null };
+        messages.push(cur);
+        curDepth = stack.length;
+      }
+      continue;
+    }
+    if (c === "}" || c === "]") {
+      if (stack.length === curDepth) cur = null;
+      stack.pop();
+      continue;
+    }
+    if (c === ",") {
+      if (top?.type === "o") top.expectKey = true;
+      continue;
+    }
+    if (c === ":") {
+      if (top) top.expectKey = false;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') j += s[j] === "\\" ? 2 : 1;
+      if (top === null || j - i > MAX_ENVELOPE_STRING + 2) {
+        if (top && top.type === "o" && top.expectKey) top.key = null;
+        i = j;
+        continue; // untracked depth or too long to be an envelope field: skip without copying
+      }
+      const token = s.slice(i, j + 1);
+      i = j;
+      if (top?.type === "o" && top.expectKey) {
+        top.key = decodeSmallJsonString(token);
+      } else {
+        const v = decodeSmallJsonString(token);
+        if (v !== null) assign(v);
+      }
+      continue;
+    }
+    // number / literal
+    let j = i;
+    while (j < s.length && !",]} \t\n\r".includes(s[j])) j++;
+    if (top !== null && j - i <= 32) {
+      const token = s.slice(i, j);
+      if (/^-?\d{1,16}(?:\.\d+)?$/.test(token)) assign(Number(token));
+    }
+    i = j - 1;
+  }
+  return { isBatch, messages };
+}
+
+/**
+ * Fail-closed answer for a frame mcp-guard will not inspect (too deep, or the inspection
+ * itself failed). Nothing of the frame is forwarded. Whoever sent a request gets a -32005
+ * error with the same id, so no call hangs: agent requests are answered to the agent, server
+ * requests to the server, and a *response* becomes an error response for the side that is
+ * waiting for it (the agent's answer to a server request goes to the server as an error).
+ * Notifications and frames without a usable id are dropped. Never quotes the frame, and never
+ * parses the whole frame (see `scanEnvelopes`).
+ */
+function refuseFrame(raw, direction, kind, limit) {
+  const { isBatch, messages } = scanEnvelopes(raw);
+  const repliesToClient = [];
+  const repliesToUpstream = [];
+  const toAgent = [];
+  for (const msg of messages) {
+    if (msg.id === null) continue;
+    const reply = refusalError(msg.id, kind, limit);
+    if (direction === "agent->mcp") {
+      // A request goes back to the agent; a response to a server request goes to the server.
+      if (msg.method) repliesToClient.push(JSON.stringify(reply));
+      else repliesToUpstream.push(JSON.stringify(reply));
+    } else if (msg.method) {
+      repliesToUpstream.push(JSON.stringify(reply));
+    } else {
+      toAgent.push(reply);
+    }
+  }
+  const first = messages[0] ?? null;
+  return {
+    action: kind,
+    output: toAgent.length === 0 ? null : JSON.stringify(isBatch ? toAgent : toAgent[0]),
+    repliesToUpstream,
+    repliesToClient,
+    findings: [],
+    injectionAlerts: [],
+    policyRules: [],
+    taintedPaths: [],
+    unparseable: messages.length === 0,
+    ...(isBatch ? { isBatch: true } : {}),
+    id: first?.id ?? null,
+    method: safeLabel(first?.method ?? null),
+    tool: safeLabel(first?.tool ?? null),
+  };
+}
+
 function shouldBlockAlerts(alerts, blockMinRules) {
   if (alerts.length === 0) return false;
   if (alerts.some((a) => a.severity === "critical")) return true;
@@ -310,7 +615,7 @@ function shouldRehydrateOutbound(parsed, rehydrateOutboundPii) {
     if (
       !parsed ||
       typeof parsed !== "object" ||
-      parsed.method !== "tools/call" ||
+      !isToolsCallMethod(parsed.method) ||
       typeof parsed.params?.name !== "string"
     ) {
       return false;
@@ -338,13 +643,15 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     injectionThreshold = "medium",
     policy = null,
   } = options;
+  const rewriteOutboundSecrets =
+    options.rewriteOutboundSecrets ?? policy?.redaction?.rewriteOutboundSecrets ?? false;
 
   const isOutboundToolCall =
     direction === "agent->mcp" &&
     Boolean(policy) &&
     parsed !== null &&
     typeof parsed === "object" &&
-    parsed.method === "tools/call";
+    isToolsCallMethod(parsed.method);
 
   const toolName =
     isOutboundToolCall &&
@@ -395,9 +702,50 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
     allowEmailDomains,
     disabledRules,
     customRules,
-    allowPatterns,
+    allowPatterns:
+      direction === "agent->mcp"
+        ? [...(allowPatterns ?? []), ...DOCUMENTATION_EXAMPLE_PATTERNS]
+        : allowPatterns,
     skipPaths,
   });
+
+  // Phase 1b: an outbound tool call carrying a secret is blocked, not silently rewritten.
+  // Tools act on their arguments (write_file, git commit, create_or_update_file...), so a
+  // rewritten argument means the tool "succeeds" while corrupting the user's data. Same for
+  // placeholders the agent copied from a redacted result. Independent of whether a policy is
+  // loaded; tools.allowSecretFields exempts fields; --rewrite-outbound-secrets opts back in.
+  if (
+    !rewriteOutboundSecrets &&
+    direction === "agent->mcp" &&
+    parsed !== null &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    isToolsCallMethod(parsed.method)
+  ) {
+    const callTool = typeof parsed.params?.name === "string" ? parsed.params.name : "";
+    const callSkip = skipPaths ?? (policy ? getOutboundSecretSkipPaths(callTool, policy) : null);
+    // PII rewriting stays an explicit opt-in (--redact-outbound-pii); only secrets block here.
+    const secretFindings = findings.filter((f) => !PII_RULE_IDS.has(f.ruleId));
+    const placeholders =
+      parsed.params && typeof parsed.params === "object"
+        ? findPlaceholderPaths(parsed.params, "params", callSkip && callSkip.size > 0 ? callSkip : null, [])
+        : [];
+    if (secretFindings.length > 0 || placeholders.length > 0) {
+      const hasId = parsed.id !== undefined && parsed.id !== null;
+      return {
+        action: "secret_blocked",
+        message: null,
+        replyToUpstream: null,
+        replyToClient: hasId
+          ? buildOutboundSecretError(parsed.id, callTool || null, secretFindings, placeholders)
+          : null,
+        findings,
+        injectionAlerts: [],
+        policyRules: [],
+        taintedPaths: [],
+      };
+    }
+  }
 
   let sanitized = redactedPayload;
   if (willRehydrate) {
@@ -553,8 +901,25 @@ function inspectSingleJsonRpcMessage(parsed, direction, options) {
 /**
  * Inspects a single framed JSON-RPC payload (or unparseable raw frame) in either direction.
  * Never fails open on unparseable frames: raw text is always scrubbed with redactText.
+ * Never throws: a frame nested deeper than `maxFrameDepth` (default
+ * `DEFAULT_MAX_FRAME_DEPTH`), or one whose inspection fails, is refused with action
+ * `too_deep` / `inspect_failed` (see `refuseFrame`) instead of crashing the proxy.
  */
 export function inspectFrame(raw, direction, options = {}) {
+  // Anything but a positive integer would silently disable the check (NaN compares false).
+  const limit =
+    Number.isInteger(options.maxFrameDepth) && options.maxFrameDepth > 0 ? options.maxFrameDepth : DEFAULT_MAX_FRAME_DEPTH;
+  if (typeof raw === "string" && measureJsonDepth(raw, limit) > limit) {
+    return refuseFrame(raw, direction, "too_deep", limit);
+  }
+  try {
+    return inspectFrameUnchecked(raw, direction, options);
+  } catch (err) {
+    return refuseFrame(raw, direction, err?.code === "FRAME_TOO_DEEP" ? "too_deep" : "inspect_failed", limit);
+  }
+}
+
+function inspectFrameUnchecked(raw, direction, options = {}) {
   const {
     redactPii = true,
     redactOutboundPii = false,
@@ -680,7 +1045,7 @@ export function inspectFrame(raw, direction, options = {}) {
       const itemMethod =
         item && typeof item === "object" && typeof item.method === "string" ? item.method : null;
       const itemTool =
-        itemMethod === "tools/call" &&
+        isToolsCallMethod(itemMethod) &&
         item.params &&
         typeof item.params === "object" &&
         typeof item.params.name === "string"
@@ -690,7 +1055,7 @@ export function inspectFrame(raw, direction, options = {}) {
         item && typeof item === "object" && item.id !== undefined && item.id !== null
           ? item.id
           : null;
-      batchItems.push({ id: itemId, method: itemMethod, tool: itemTool, action: res.action });
+      batchItems.push({ id: itemId, method: safeLabel(itemMethod), tool: safeLabel(itemTool), action: res.action });
 
       allFindings.push(...res.findings);
       allAlerts.push(...res.injectionAlerts);
@@ -703,7 +1068,7 @@ export function inspectFrame(raw, direction, options = {}) {
         repliesToClient.push(JSON.stringify(res.replyToClient));
       }
       if (res.action === "tainted") taintedCount++;
-      if (res.action === "policy_denied") policyDeniedCount++;
+      if (isPreExecutionBlock(res.action)) policyDeniedCount++;
       if (res.message !== null) {
         outBatch.push(res.message);
       } else {
@@ -712,7 +1077,9 @@ export function inspectFrame(raw, direction, options = {}) {
     }
 
     let action = "forward";
-    if (outBatch.length === 0 && policyDeniedCount > 0) action = "policy_denied";
+    if (outBatch.length === 0 && policyDeniedCount > 0) {
+      action = batchItems.some((b) => b.action === "policy_denied") ? "policy_denied" : "secret_blocked";
+    }
     else if (outBatch.length === 0) action = "drop";
     else if (blockedCount > 0) action = "replace";
     else if (taintedCount > 0) action = "tainted";
@@ -741,7 +1108,7 @@ export function inspectFrame(raw, direction, options = {}) {
       ? parsed.method
       : null;
   const tool =
-    method === "tools/call" &&
+    isToolsCallMethod(method) &&
     parsed.params &&
     typeof parsed.params === "object" &&
     typeof parsed.params.name === "string"
@@ -763,8 +1130,8 @@ export function inspectFrame(raw, direction, options = {}) {
     taintedPaths: res.taintedPaths,
     unparseable: false,
     id,
-    method,
-    tool,
+    method: safeLabel(method),
+    tool: safeLabel(tool),
   };
 }
 
@@ -785,7 +1152,7 @@ function mapAuditAction(res) {
   if (
     res.action === "replace" ||
     res.action === "drop_and_reply" ||
-    res.action === "policy_denied"
+    isPreExecutionBlock(res.action)
   ) {
     return "blocked";
   }
@@ -1010,17 +1377,22 @@ export function runStdioProxy(command, args = [], options = {}) {
 
       if (res.isBatch && Array.isArray(res.batchItems)) {
         for (const item of res.batchItems) {
-          if (item.action !== "policy_denied") {
+          if (!isPreExecutionBlock(item.action)) {
             pendingCalls.remember(item.id, item.method, item.tool);
           }
         }
-      } else if (res.action !== "policy_denied") {
+      } else if (!isPreExecutionBlock(res.action)) {
         pendingCalls.remember(res.id, res.method, res.tool);
       }
 
       recordAudit("agent->mcp", res, res.method, res.tool, latencyMs);
 
-      if (res.findings.length > 0 || res.policyRules.length > 0 || res.unparseable) {
+      if (
+        res.findings.length > 0 ||
+        res.policyRules.length > 0 ||
+        res.unparseable ||
+        isPreExecutionBlock(res.action)
+      ) {
         const parts = [
           "dir=agent->mcp",
           res.method ? `method=${sanitizeLogToken(res.method)}` : null,
@@ -1035,6 +1407,11 @@ export function runStdioProxy(command, args = [], options = {}) {
 
       for (const reply of res.repliesToClient) {
         safeWrite(output, encodeFrame(reply, framing));
+      }
+      // e.g. the agent answered a server request with a refused (too-deep) frame: the server
+      // still gets an error for its request id instead of waiting forever.
+      for (const reply of res.repliesToUpstream) {
+        safeWrite(child.stdin, encodeFrame(reply, framing));
       }
 
       if (res.output !== null) {
@@ -1074,7 +1451,12 @@ export function runStdioProxy(command, args = [], options = {}) {
 
       recordAudit("mcp->agent", res, correlatedMethod, correlatedTool, latencyMs);
 
-      if (res.findings.length > 0 || res.injectionAlerts.length > 0 || res.unparseable) {
+      if (
+        res.findings.length > 0 ||
+        res.injectionAlerts.length > 0 ||
+        res.unparseable ||
+        isPreExecutionBlock(res.action)
+      ) {
         const parts = [
           "dir=mcp->agent",
           correlatedMethod ? `method=${sanitizeLogToken(correlatedMethod)}` : null,

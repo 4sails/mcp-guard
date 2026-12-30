@@ -1,10 +1,40 @@
 /**
  * Safe, idempotent `mcp-guard wrap` / `unwrap` config transformer for
  * Cursor (.cursor/mcp.json), Claude Desktop (claude_desktop_config.json),
- * Claude Code (.mcp.json), and VS Code (.vscode/mcp.json).
+ * Claude Code (.mcp.json, and ~/.claude.json top-level and per-project `mcpServers`),
+ * VS Code (.vscode/mcp.json and the user-level mcp.json), and Windsurf.
+ *
+ * Files are read as JSONC (comments, trailing commas). A file with comments is written by
+ * editing only the changed `command` / `args` values in place, so the comments survive; the
+ * edited text is re-parsed and must equal the intended config, otherwise the write is refused
+ * unless `force` is set (then the file is re-serialized and its comments are lost).
  */
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fchownSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { redactText } from "./redact.mjs";
+import {
+  applyTextEdits,
+  findMember,
+  listJsoncComments,
+  parseJsonc,
+  parseJsoncTree,
+} from "./jsonc.mjs";
 
 const PKG_VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8")
@@ -13,17 +43,146 @@ const PKG_VERSION = JSON.parse(
 const DEFAULT_WRAPPER_CMD = "npx";
 const DEFAULT_WRAPPER_ARGS = ["-y", `@4sails/mcp-guard@${PKG_VERSION}`];
 
-function findServersKey(config) {
-  if (!config || typeof config !== "object" || Array.isArray(config)) {
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+/**
+ * Lists every MCP server map in a client config: the top-level `mcpServers` (or VS Code's
+ * `servers`) and, for Claude Code's `~/.claude.json`, each `projects[<path>].mcpServers`
+ * (where `claude mcp add` writes by default). Each entry is
+ * `{ path: string[], project: string | null, servers: object }`.
+ * Shared by `doctor`, `setup` and `wrap` so all three see the same servers.
+ */
+export function listServerMaps(config) {
+  if (!isPlainObject(config)) {
     throw new Error("Invalid MCP config: root must be a JSON object.");
   }
-  if (config.mcpServers && typeof config.mcpServers === "object" && !Array.isArray(config.mcpServers)) {
-    return "mcpServers";
+  const maps = [];
+  if (isPlainObject(config.mcpServers)) {
+    maps.push({ path: ["mcpServers"], project: null, servers: config.mcpServers });
+  } else if (isPlainObject(config.servers)) {
+    maps.push({ path: ["servers"], project: null, servers: config.servers });
   }
-  if (config.servers && typeof config.servers === "object" && !Array.isArray(config.servers)) {
-    return "servers";
+  if (isPlainObject(config.projects)) {
+    for (const [projectPath, project] of Object.entries(config.projects)) {
+      if (isPlainObject(project) && isPlainObject(project.mcpServers)) {
+        maps.push({ path: ["projects", projectPath, "mcpServers"], project: projectPath, servers: project.mcpServers });
+      }
+    }
   }
-  throw new Error('Invalid MCP config: expected a top-level "mcpServers" or "servers" object.');
+  return maps;
+}
+
+function serverLabel(name, map) {
+  return map.project === null ? name : `${name} (project ${map.project})`;
+}
+
+function requireServerMaps(config) {
+  const maps = listServerMaps(config);
+  if (maps.length === 0) {
+    throw new Error('Invalid MCP config: expected a top-level "mcpServers" or "servers" object.');
+  }
+  return maps;
+}
+
+/** Returns a copy of `config` with the value at `path` replaced (copies only along the path). */
+/**
+ * Sets an own property even for names like `__proto__` (a server may be called that, and a
+ * plain assignment would change the object's prototype and silently drop the server).
+ */
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, configurable: true, writable: true });
+}
+
+function setAtPath(config, path, value) {
+  if (path.length === 0) return value;
+  const [head, ...rest] = path;
+  return { ...config, [head]: setAtPath(config[head], rest, value) };
+}
+
+function transformServerMaps(config, options, visit) {
+  const { servers = null } = options;
+  const maps = requireServerMaps(config);
+  const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
+  let next = config;
+  const changedEntries = [];
+  for (const map of maps) {
+    const nextServers = {};
+    for (const [name, entry] of Object.entries(map.servers)) {
+      if (filterSet && !filterSet.has(name)) {
+        setOwn(nextServers, name, entry);
+        continue;
+      }
+      const replaced = visit(name, entry, serverLabel(name, map));
+      setOwn(nextServers, name, replaced ?? entry);
+      if (replaced) changedEntries.push({ path: [...map.path, name], entry: replaced });
+    }
+    next = setAtPath(next, map.path, nextServers);
+  }
+  return { config: next, serversKey: maps[0].path[maps[0].path.length - 1], changedEntries };
+}
+
+// Servers whose tools read and write files or repositories. PII redaction on their results
+// puts placeholders such as [REDACTED:EMAIL_ADDRESS] into file contents the agent then edits
+// and writes back, so `wrap` gives them `--default-no-pii` (secrets stay redacted, writes
+// carrying secrets or placeholders are blocked, and a policy's `redactPii` still wins).
+const CODE_SERVER_PACKAGES = [
+  "@modelcontextprotocol/server-filesystem",
+  "@modelcontextprotocol/server-git",
+  "mcp-server-git",
+  "mcp_server_git",
+  "mcp-server-filesystem",
+  "@wonderwhy-er/desktop-commander",
+  "desktop-commander",
+  "@cyanheads/git-mcp-server",
+];
+const PII_CHOICE_FLAGS = new Set([
+  "--no-pii",
+  "--pseudonymize-pii",
+  "--rehydrate-outbound-pii",
+  "--redact-outbound-pii",
+]);
+
+function packageNameOf(token) {
+  let t = String(token).trim().toLowerCase();
+  // Python `pkg==1.2` / `pkg>=1.2`, npm `pkg@1.2` (but keep the leading @ of a scope).
+  t = t.replace(/[=<>~!]=?.*$/, "");
+  const at = t.indexOf("@", 1);
+  if (at !== -1) t = t.slice(0, at);
+  return t;
+}
+
+/**
+ * True when a stdio server entry runs a known filesystem/git/code server (by package or module
+ * name anywhere in `command` / `args`, ignoring versions and paths).
+ */
+export function isCodeServer(entry) {
+  if (!entry || typeof entry !== "object" || typeof entry.command !== "string") return false;
+  const tokens = [entry.command, ...(Array.isArray(entry.args) ? entry.args : [])];
+  for (const raw of tokens) {
+    if (typeof raw !== "string" || raw.startsWith("-")) continue;
+    const name = packageNameOf(raw);
+    const base = name.split(/[\\/]/).pop();
+    for (const pkg of CODE_SERVER_PACKAGES) {
+      if (name === pkg || base === pkg || (pkg.includes("/") && name.endsWith(pkg))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The note `wrap` and `setup` print for servers that got `--default-no-pii`, or `null`.
+ * `optOut` names how to turn it off in that command (`--keep-pii`).
+ */
+export function formatCodeServerNote(names, optOut = "--keep-pii") {
+  if (!Array.isArray(names) || names.length === 0) return null;
+  return (
+    `Note: ${names.join(", ")} look like filesystem/git/code servers, so PII redaction off by default ` +
+    "for them (PII placeholders in file contents would be written back into your files). Secrets are " +
+    "still redacted, writes carrying secrets are blocked, and a policy's redaction.redactPii still wins. " +
+    `Use ${optOut} to keep PII redaction on them.`
+  );
 }
 
 /**
@@ -69,50 +228,48 @@ export function wrapMcpConfig(config, options = {}) {
     wrapperArgs = DEFAULT_WRAPPER_ARGS,
     proxyFlags = [],
     servers = null,
+    codeServerNoPii = true,
   } = options;
 
-  const serversKey = findServersKey(config);
-  const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
+  const piiChosen = proxyFlags.some((f) => PII_CHOICE_FLAGS.has(f));
+  const noPiiDefaulted = [];
 
   const wrapped = [];
   const alreadyWrapped = [];
   const skipped = [];
-  const nextServers = {};
 
-  for (const [name, entry] of Object.entries(config[serversKey])) {
-    if (filterSet && !filterSet.has(name)) {
-      nextServers[name] = entry;
-      continue;
-    }
+  const out = transformServerMaps(config, { servers }, (name, entry, label) => {
     if (!entry || typeof entry !== "object" || typeof entry.command !== "string") {
-      skipped.push({ name, reason: "non_stdio_server" });
-      nextServers[name] = entry;
-      continue;
+      skipped.push({ name: label, reason: "non_stdio_server" });
+      return null;
     }
     if (isWrappedServer(entry)) {
-      alreadyWrapped.push(name);
-      nextServers[name] = entry;
-      continue;
+      alreadyWrapped.push(label);
+      return null;
     }
-
     const origArgs = Array.isArray(entry.args) ? entry.args : [];
-    nextServers[name] = {
+    const entryFlags = [...proxyFlags];
+    if (codeServerNoPii && !piiChosen && isCodeServer(entry)) {
+      // Not `--no-pii`: that flag would beat a policy's `redaction.redactPii: true`.
+      entryFlags.push("--default-no-pii");
+      noPiiDefaulted.push(label);
+    }
+    wrapped.push(label);
+    return {
       ...entry,
       command: wrapperCommand,
-      args: [...wrapperArgs, "proxy", ...proxyFlags, "--", entry.command, ...origArgs],
+      args: [...wrapperArgs, "proxy", ...entryFlags, "--", entry.command, ...origArgs],
     };
-    wrapped.push(name);
-  }
+  });
 
   return {
-    config: {
-      ...config,
-      [serversKey]: nextServers,
-    },
-    serversKey,
+    config: out.config,
+    serversKey: out.serversKey,
+    changedEntries: out.changedEntries,
     wrapped,
     alreadyWrapped,
     skipped,
+    noPiiDefaulted,
     changed: wrapped.length > 0,
   };
 }
@@ -122,47 +279,32 @@ export function wrapMcpConfig(config, options = {}) {
  */
 export function unwrapMcpConfig(config, options = {}) {
   const { servers = null } = options;
-  const serversKey = findServersKey(config);
-  const filterSet = servers && servers.length > 0 ? new Set(servers) : null;
-
   const unwrapped = [];
   const notWrapped = [];
   const skipped = [];
-  const nextServers = {};
 
-  for (const [name, entry] of Object.entries(config[serversKey])) {
-    if (filterSet && !filterSet.has(name)) {
-      nextServers[name] = entry;
-      continue;
-    }
+  const out = transformServerMaps(config, { servers }, (name, entry, label) => {
     if (!entry || typeof entry !== "object" || typeof entry.command !== "string") {
-      skipped.push({ name, reason: "non_stdio_server" });
-      nextServers[name] = entry;
-      continue;
+      skipped.push({ name: label, reason: "non_stdio_server" });
+      return null;
     }
     if (!isWrappedServer(entry)) {
-      notWrapped.push(name);
-      nextServers[name] = entry;
-      continue;
+      notWrapped.push(label);
+      return null;
     }
-
     const sepIdx = entry.args.indexOf("--");
-    const origCmd = entry.args[sepIdx + 1];
-    const origArgs = entry.args.slice(sepIdx + 2);
-    nextServers[name] = {
+    unwrapped.push(label);
+    return {
       ...entry,
-      command: origCmd,
-      args: origArgs,
+      command: entry.args[sepIdx + 1],
+      args: entry.args.slice(sepIdx + 2),
     };
-    unwrapped.push(name);
-  }
+  });
 
   return {
-    config: {
-      ...config,
-      [serversKey]: nextServers,
-    },
-    serversKey,
+    config: out.config,
+    serversKey: out.serversKey,
+    changedEntries: out.changedEntries,
     unwrapped,
     notWrapped,
     skipped,
@@ -228,21 +370,29 @@ export function formatJsonDiff(beforeText, afterText, label = "mcp.json") {
   return `${lines.join("\n")}\n`;
 }
 
+function pathExistsNoFollow(p) {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function chooseBackupPath(filePath) {
+  // lstat, not exists: a dangling `.bak` symlink must be skipped, never written through.
   const simple = `${filePath}.bak`;
-  if (!existsSync(simple)) return simple;
+  if (!pathExistsNoFollow(simple)) return simple;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   return `${filePath}.${stamp}.bak`;
 }
 
 const ENV_PLACEHOLDER_RE = /^\$\{[^}]+\}$/;
 
-function maskConfigSecretsForDiff(config, serversKey) {
-  const servers = config[serversKey];
-  if (!servers || typeof servers !== "object") return config;
+function maskEnvValues(servers) {
   const maskedServers = {};
   for (const [name, entry] of Object.entries(servers)) {
-    if (entry && typeof entry === "object" && entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+    if (entry && typeof entry === "object" && isPlainObject(entry.env)) {
       const maskedEnv = {};
       for (const [k, v] of Object.entries(entry.env)) {
         if (typeof v === "string" && v.length > 0 && !ENV_PLACEHOLDER_RE.test(v.trim())) {
@@ -251,19 +401,166 @@ function maskConfigSecretsForDiff(config, serversKey) {
           maskedEnv[k] = v;
         }
       }
-      maskedServers[name] = { ...entry, env: maskedEnv };
+      setOwn(maskedServers, name, { ...entry, env: maskedEnv });
     } else {
-      maskedServers[name] = entry;
+      setOwn(maskedServers, name, entry);
     }
   }
-  return { ...config, [serversKey]: maskedServers };
+  return maskedServers;
 }
 
-function writeFileAtomically(filePath, content) {
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+function maskConfigSecretsForDiff(config) {
+  let masked = config;
+  for (const map of listServerMaps(config)) {
+    masked = setAtPath(masked, map.path, maskEnvValues(map.servers));
+  }
+  return masked;
+}
+
+function getAtPath(value, path) {
+  let cur = value;
+  for (const key of path) {
+    if (!cur || typeof cur !== "object" || !Object.prototype.hasOwnProperty.call(cur, key)) return undefined;
+    cur = cur[key];
+  }
+  return cur;
+}
+
+function isSuffix(longer, shorter) {
+  if (shorter.length > longer.length) return false;
+  const off = longer.length - shorter.length;
+  return shorter.every((v, i) => isDeepStrictEqual(v, longer[off + i]));
+}
+
+/** Edits that turn the array node `node` (original values `oldArr`) into `newArr`. */
+function argsEdits(rawText, node, oldArr, newArr) {
+  const items = node.items;
+  if (isSuffix(newArr, oldArr)) {
+    // wrap: new items go in front; the original items and any comments between them stay.
+    const added = newArr.slice(0, newArr.length - oldArr.length).map((a) => JSON.stringify(a));
+    if (added.length === 0) return [];
+    // No trailing space when the original items start on the next line.
+    const sep = items.length === 0 ? "" : /^[ \t]*\r?\n/.test(rawText.slice(node.start + 1)) ? "," : ", ";
+    return [{ start: node.start + 1, end: node.start + 1, text: `${added.join(", ")}${sep}` }];
+  }
+  if (isSuffix(oldArr, newArr)) {
+    // unwrap: mcp-guard's own prefix items go; the remaining original items stay as written.
+    const k = oldArr.length - newArr.length;
+    if (k === 0) return [];
+    if (k < items.length) return [{ start: node.start + 1, end: items[k].start, text: "" }];
+    let end = items[items.length - 1].end;
+    const rest = /^[ \t\r\n]*,/.exec(rawText.slice(end));
+    if (rest) end += rest[0].length;
+    return [{ start: node.start + 1, end, text: "" }];
+  }
+  return [{ start: node.start, end: node.end, text: `[${newArr.map((a) => JSON.stringify(a)).join(", ")}]` }];
+}
+
+/**
+ * Rewrites only the changed servers' `command` and `args` inside the original JSONC text,
+ * keeping comments and formatting everywhere else (including comments between `args` items:
+ * wrap inserts in front of them, unwrap removes only mcp-guard's own prefix). Returns
+ * `{ text, lost }` (`lost` = comments that did not survive), or `null` when the edit cannot be
+ * proven correct (the caller then refuses or, with `force`, re-serializes).
+ */
+function editJsoncPreservingComments(rawText, changedEntries, expectedConfig) {
+  let tree;
+  let original;
   try {
-    writeFileSync(tmpPath, content, "utf8");
-    renameSync(tmpPath, filePath);
+    tree = parseJsoncTree(rawText);
+    original = parseJsonc(rawText).value;
+  } catch {
+    return null;
+  }
+  const edits = [];
+  for (const { path, entry } of changedEntries) {
+    let node = tree;
+    for (const key of path) {
+      const member = findMember(node, key);
+      if (!member) return null;
+      node = member.value;
+    }
+    if (node.type !== "object") return null;
+    const cmd = findMember(node, "command");
+    if (!cmd) return null;
+    edits.push({ start: cmd.value.start, end: cmd.value.end, text: JSON.stringify(entry.command) });
+    const args = findMember(node, "args");
+    const oldArgs = getAtPath(original, [...path, "args"]);
+    if (args && args.value.type === "array" && Array.isArray(oldArgs)) {
+      edits.push(...argsEdits(rawText, args.value, oldArgs, entry.args));
+    } else if (args) {
+      edits.push({ start: args.value.start, end: args.value.end, text: `[${entry.args.map((a) => JSON.stringify(a)).join(", ")}]` });
+    } else {
+      edits.push({
+        start: cmd.value.end,
+        end: cmd.value.end,
+        text: `, "args": [${entry.args.map((a) => JSON.stringify(a)).join(", ")}]`,
+      });
+    }
+  }
+  let edited;
+  try {
+    edited = applyTextEdits(rawText, edits);
+    // Proof: the edited text must parse to exactly the config we meant to write.
+    if (!isDeepStrictEqual(parseJsonc(edited).value, expectedConfig)) return null;
+  } catch {
+    return null;
+  }
+  // Count comments that did not survive (multiset difference), so messages stay truthful.
+  const remaining = new Map();
+  for (const c of listJsoncComments(edited)) remaining.set(c, (remaining.get(c) ?? 0) + 1);
+  let lost = 0;
+  for (const c of listJsoncComments(rawText)) {
+    const left = remaining.get(c) ?? 0;
+    if (left > 0) remaining.set(c, left - 1);
+    else lost++;
+  }
+  return { text: edited, lost };
+}
+
+/**
+ * Creates `filePath` exclusively (`wx`, so an existing file or planted symlink is never
+ * followed) and writes `content` with the permission bits and, where the OS lets us, the
+ * owner of `meta` (an `fs.Stats`). `fchmod` runs after `open` because the open mode is
+ * filtered by the umask; a 0600 config must never come back 0644.
+ */
+function writeNewFileLike(filePath, content, meta) {
+  const perm = meta.mode & 0o7777;
+  const fd = openSync(filePath, "wx", perm & 0o777);
+  try {
+    if (process.platform !== "win32") {
+      fchmodSync(fd, perm);
+      const myUid = typeof process.getuid === "function" ? process.getuid() : -1;
+      const myGid = typeof process.getgid === "function" ? process.getgid() : -1;
+      if (meta.uid !== myUid || meta.gid !== myGid) {
+        try {
+          fchownSync(fd, meta.uid, meta.gid);
+        } catch {
+          // Only root may give a file away; a non-root user writing a file they can already
+          // write keeps their own ownership, which is the best that can be done.
+        }
+      }
+    }
+    writeSync(fd, content, null, "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Atomically replaces the file `filePath` points to. Symlinks are resolved first so the real
+ * file is updated and the link is left in place (dotfile managers keep configs this way);
+ * the temp file lives next to the real file so the rename never crosses a filesystem.
+ * Mode and owner are copied from the file being replaced.
+ */
+function writeFileAtomically(filePath, content) {
+  const targetPath = realpathSync(filePath);
+  const meta = statSync(targetPath);
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeNewFileLike(tmpPath, content, meta);
+    renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -272,6 +569,63 @@ function writeFileAtomically(filePath, content) {
     }
     throw err;
   }
+  return targetPath;
+}
+
+function realOrSelf(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isInside(root, p) {
+  const rel = relative(root, p);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * Resolves where a config path really points. When it goes through a symlink, the target must
+ * lie under one of `linkRoots` (by default the config's own folder and the user's home), so a
+ * project that ships `.mcp.json -> /somewhere/else.json` cannot make `wrap` rewrite a file
+ * outside the project. Returns `{ realPath, viaLink, outsideRoots }`.
+ */
+function resolveLinkTarget(filePath, linkRoots) {
+  const given = resolve(filePath);
+  const realPath = realpathSync(given);
+  const roots = (linkRoots && linkRoots.length > 0 ? linkRoots : [dirname(given), homedir()]).map((r) => ({
+    raw: resolve(r),
+    real: realOrSelf(r),
+  }));
+  const insideAnyRoot = (p) => roots.some((r) => isInside(r.real, p));
+  // Find the root the given path lies under. Every folder between that root and the file is
+  // then checked, so a linked parent (`.cursor -> /elsewhere`) counts as well as a linked file,
+  // while links *above* the root (macOS /tmp -> /private/tmp) are absorbed by its real form.
+  let holder = roots.find((r) => isInside(r.raw, given)) ?? roots.find((r) => isInside(r.real, given));
+  let base = holder ? (isInside(holder.raw, given) ? holder.raw : holder.real) : null;
+  if (!holder) {
+    // The path may name a root through a different link than the root itself does (root given
+    // as /private/tmp/proj, path as /tmp/proj/.cursor/mcp.json). Walk up the path's folders and
+    // take the first one whose real path is a root's real path.
+    for (let dir = dirname(given); ; dir = dirname(dir)) {
+      const real = realOrSelf(dir);
+      holder = roots.find((r) => r.real === real) ?? null;
+      if (holder) {
+        base = dir;
+        break;
+      }
+      if (dirname(dir) === dir) break;
+    }
+  }
+  if (holder) {
+    const expected = join(holder.real, relative(base, given));
+    const viaLink = realPath !== expected;
+    return { realPath, viaLink, outsideRoots: viaLink && !insideAnyRoot(realPath) };
+  }
+  // A path outside every root (the user named it explicitly): only its own last hop matters.
+  const viaLink = realPath !== join(realOrSelf(dirname(given)), basename(given));
+  return { realPath, viaLink, outsideRoots: viaLink && !insideAnyRoot(realPath) };
 }
 
 /**
@@ -281,13 +635,32 @@ function writeFileAtomically(filePath, content) {
  * in the returned `diff` string without mutating the actual written config.
  */
 export function applyMcpConfigTransform(filePath, mode, options = {}) {
-  const { apply = false, maskSecrets = true, ...transformOpts } = options;
+  const {
+    apply = false,
+    maskSecrets = true,
+    followLinks = false,
+    linkRoots = null,
+    force = false,
+    preserveComments = true,
+    ...transformOpts
+  } = options;
+  const link = resolveLinkTarget(filePath, linkRoots);
+  if (apply && link.outsideRoots && !followLinks) {
+    const err = new Error(
+      `${filePath} is a symlink to ${link.realPath}, which is outside this project and your home folder. ` +
+        "Nothing was written. Re-run with --follow-links if you really want to change that file."
+    );
+    err.code = "SYMLINK_OUTSIDE_ROOT";
+    throw err;
+  }
   const rawBefore = readFileSync(filePath, "utf8");
   let parsed;
+  let hasComments;
   try {
-    parsed = JSON.parse(rawBefore);
+    ({ value: parsed, hasComments } = parseJsonc(rawBefore));
   } catch (err) {
-    throw new Error(`Invalid JSON in ${filePath}: ${err.message}`);
+    // err.message is position-only (see jsonc.mjs): no file text, which may hold a secret.
+    throw new Error(`${filePath}: ${err.message}`);
   }
 
   const result =
@@ -300,8 +673,8 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   let diffBeforeText;
   let diffAfterText;
   if (maskSecrets) {
-    const maskedBefore = maskConfigSecretsForDiff(parsed, result.serversKey);
-    const maskedAfter = maskConfigSecretsForDiff(result.config, result.serversKey);
+    const maskedBefore = maskConfigSecretsForDiff(parsed);
+    const maskedAfter = maskConfigSecretsForDiff(result.config);
     diffBeforeText = redactText(`${JSON.stringify(maskedBefore, null, 2)}\n`, { redactPii: false }).text;
     diffAfterText = redactText(`${JSON.stringify(maskedAfter, null, 2)}\n`, { redactPii: false }).text;
   } else {
@@ -310,16 +683,51 @@ export function applyMcpConfigTransform(filePath, mode, options = {}) {
   }
   const diff = formatJsonDiff(diffBeforeText, diffAfterText, filePath);
 
+  // Files with comments: edit in place so the comments survive; never drop them silently.
+  let textToWrite = formattedAfter;
+  let commentsPreserved = null;
+  let commentsLost = 0;
+  if (hasComments && result.changed) {
+    const total = listJsoncComments(rawBefore).length;
+    const edited = preserveComments
+      ? editJsoncPreservingComments(rawBefore, result.changedEntries, result.config)
+      : null;
+    if (edited !== null && edited.lost === 0) {
+      textToWrite = edited.text;
+      commentsPreserved = true;
+    } else {
+      // Some (edited.lost) or all comments would go.
+      commentsLost = edited !== null ? edited.lost : total;
+      commentsPreserved = false;
+      if (apply && !force) {
+        const err = new Error(
+          `${filePath}: ${commentsLost} of ${total} comment(s) could not be kept while rewriting it. ` +
+            "Nothing was written. Re-run with --force to write it anyway (the .bak keeps the original)."
+        );
+        err.code = "JSONC_COMMENTS_WOULD_BE_LOST";
+        throw err;
+      }
+      if (edited !== null) textToWrite = edited.text;
+    }
+  }
+
   let backupPath = null;
   if (apply && result.changed) {
+    // The backup holds exactly the bytes we parsed, with the original's mode and owner, so
+    // a 0600 config with API keys in `env` does not leave a world-readable copy behind.
     backupPath = chooseBackupPath(filePath);
-    copyFileSync(filePath, backupPath);
-    writeFileAtomically(filePath, formattedAfter);
+    writeNewFileLike(backupPath, rawBefore, statSync(filePath));
+    writeFileAtomically(filePath, textToWrite);
   }
 
   return {
     ...result,
+    hasComments,
+    commentsPreserved,
+    commentsLost,
     applied: Boolean(apply && result.changed),
+    realPath: link.viaLink ? link.realPath : null,
+    linkOutsideRoots: link.outsideRoots,
     backupPath,
     diff,
   };

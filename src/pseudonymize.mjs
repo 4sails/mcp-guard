@@ -6,6 +6,7 @@
  * or re-hydrated. Secrets (`SECRET_RULES`) are NEVER accepted or stored by this module
  * and always remain strictly one-way redacted (`[REDACTED:<RULE_ID>]`).
  */
+import { DEFAULT_MAX_FRAME_DEPTH, frameTooDeepError } from "./limits.mjs";
 
 export const PII_PSEUDONYM_PREFIX = Object.freeze({
   EMAIL_ADDRESS: "EMAIL",
@@ -91,6 +92,7 @@ export function createPiiPseudonymizer(options = {}) {
       value.jsonrpc === "2.0";
 
     function walk(node, depth) {
+      if (depth > DEFAULT_MAX_FRAME_DEPTH) throw frameTooDeepError();
       if (typeof node === "string") {
         const res = rehydrateText(node);
         totalRehydrated += res.rehydratedCount;

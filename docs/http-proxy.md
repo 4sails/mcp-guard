@@ -28,6 +28,8 @@ curl http://127.0.0.1:8787/_mcp-guard/health
 - **SSRF redirect protection:** All upstream requests use `redirect: "manual"` so a compromised upstream cannot issue 3xx redirects to internal or cloud-metadata endpoints.
 - **SSE & JSON-RPC batch support:** Decodes chunked multi-byte UTF-8 SSE frames safely (`StringDecoder`), merges policy-denied replies into mixed JSON-RPC batch responses, and forwards `Last-Event-ID` on SSE resume.
 - **Bounded request size:** Enforces a `16 MiB` default frame cap (`413 Payload Too Large`).
+- **Host and Origin validation (DNS-rebinding defence, as the MCP Streamable HTTP spec requires):** a request whose `Host` is not a loopback name (`127.0.0.1`, `localhost`, `[::1]`) on the proxy's port, or whose `Origin` header is present and is not the proxy's own origin, gets `403` with a JSON-RPC error and never reaches the upstream. Other local pages (`http://localhost:<any port>`) count as foreign too, since they could otherwise send blind tool calls. Clients that send no `Origin` (MCP SDKs, Claude Code, Cursor, `curl`) are unaffected. A browser-based client such as MCP Inspector must be allowed explicitly: `--allow-origin http://localhost:6274`. Allow host names with `--allow-host <name>` (any port); both flags are comma-separated or repeatable.
+- **No cookies upstream:** the client's `Cookie` header is stripped before the request goes to the remote MCP server (browser cookies for `127.0.0.1` belong to other local apps). Pass `--forward-cookies` if your upstream really needs them. When bound to a non-loopback address (`--host 0.0.0.0`), IP-literal `Host` values are accepted and ports are not compared, because Docker and reverse proxies remap them.
 
 ## 3. Running in Docker
 
@@ -44,3 +46,4 @@ docker run --rm -p 127.0.0.1:8787:8787 \
 ```
 
 > Always bind `-p 127.0.0.1:8787:8787` (or put an authenticating reverse proxy in front) when running inside Docker.
+> Clients reaching the container by a service name (e.g. `http://mcp-guard:8787` in Docker Compose) need `--allow-host mcp-guard`.

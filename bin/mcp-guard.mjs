@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   guardMcpResponse,
@@ -17,9 +18,11 @@ import {
   discoverMcpConfigs,
   runDoctor,
   formatDoctorReport,
+  formatCodeServerNote,
   runSetupWizard,
   startUiServer,
   SEVERITY_RANK,
+  DEFAULT_MAX_FRAME_DEPTH,
 } from "../src/index.mjs";
 
 const PKG = JSON.parse(
@@ -72,21 +75,26 @@ const VALUE_FLAGS = new Set([
   "--host",
   "--server",
   "--preset",
+  "--allow-host",
+  "--allow-origin",
 ]);
 
 function printHelp() {
   console.log(`mcp-guard v${VERSION} — Zero-dependency security proxy & scanner for MCP servers (by 4sails.tech)
 
 Quick Start (30 seconds):
-  mcp-guard setup [--local]
+  mcp-guard setup [--local | --global] [--yes] [--keep-pii]
       Interactive 3-step onboarding wizard (detects MCP configs, configures email domain & policy, wraps safely).
+      Needs a terminal; --yes applies the defaults without prompts (no domains, no policy file).
 
   mcp-guard doctor [--policy <mcp-guard.json>] [--json]
       Check Node.js, discover Cursor / Claude Desktop / Claude Code / VS Code / Windsurf MCP configs,
       and list unguarded servers + exact next commands.
 
   mcp-guard ui [--port 8788] [--host 127.0.0.1] [--policy <mcp-guard.json>] [--audit-log <path.jsonl>]
+              [--allow-host name1,name2]
       Launch the zero-dependency local Web Dashboard (Doctor status, Policy Tester, Live Playground, Audit Log).
+      Only answers loopback Host names and same-origin API calls (DNS-rebinding / CSRF defence).
 
   mcp-guard wrap --auto [--dry-run | --apply] [--allow-domain agency.dev]
       Auto-discover and protect all stdio MCP servers in one command (dry-run by default; --apply
@@ -103,24 +111,32 @@ Runtime & CI Commands:
                  [--policy <path>] [--allow-domain agency.dev] [--audit-log <path.jsonl>]
                  [--injection-threshold <level>] [--block-min-rules <n>] [--no-pii]
                  [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
-                 [--block-injections] [--no-taint]
+                 [--rewrite-outbound-secrets] [--keep-pii] [--block-injections] [--no-taint]
+                 [--follow-links] [--force]
       Safely wrap stdio servers in a specific mcp.json (or use --auto to discover all client configs).
+      Reads JSONC (comments, trailing commas) and keeps comments; --force rewrites a commented file
+      without them if they cannot be kept. With --auto, a file that fails is reported and skipped.
 
-  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2]
+  mcp-guard unwrap [<mcp.json> | --auto] [--dry-run | --apply] [--server name1,name2] [--follow-links] [--force]
       Cleanly revert wrapped mcp-guard servers back to their original command/args (creates .bak with --apply).
 
   mcp-guard proxy [--policy <mcp-guard.json>] [--taint-untrusted | --no-taint] [--block-injections]
                   [--block-min-rules <n>] [--injection-threshold <low|medium|high|critical>] [--no-pii]
                   [--pseudonymize-pii] [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                  [--rewrite-outbound-secrets]
                   [--allow-domain agency.dev] [--audit-log <path.jsonl>] -- <upstream-mcp-command> [args...]
-      Wrap any stdio MCP server directly on stdin/stdout.
+      Wrap any stdio MCP server directly on stdin/stdout. Tool calls whose arguments contain a secret
+      are blocked with an error (never silently rewritten) unless --rewrite-outbound-secrets is set.
 
   mcp-guard http-proxy --upstream <https://...> [--port 8787] [--host 127.0.0.1]
                        [--policy <mcp-guard.json>] [--audit-log <path.jsonl>] [--allow-domain agency.dev]
                        [--taint-untrusted | --no-taint] [--block-injections] [--block-min-rules <n>]
                        [--injection-threshold <low|medium|high|critical>] [--no-pii] [--pseudonymize-pii]
-                       [--rehydrate-outbound-pii] [--redact-outbound-pii]
+                       [--rehydrate-outbound-pii] [--redact-outbound-pii] [--rewrite-outbound-secrets]
+                       [--allow-host name1,name2] [--allow-origin http://localhost:6274] [--forward-cookies]
       Start a local Streamable HTTP / SSE MCP proxy in front of any remote MCP server.
+      Refuses foreign Host headers and browser Origins other than its own or --allow-origin (403);
+      Cookie headers are not forwarded upstream unless --forward-cookies.
 
   mcp-guard scan <file.json|-> [--jsonl] [--policy <mcp-guard.json>] [--scopes s1,s2]
                  [--allow-domain agency.dev] [--no-pii] [--pseudonymize-pii]
@@ -184,14 +200,14 @@ function suggestCommand(input) {
 const COMMAND_FLAGS = {
   setup: {
     value: new Set(),
-    bool: new Set(["--local", "--global"]),
+    bool: new Set(["--local", "--global", "--yes", "-y", "--keep-pii"]),
   },
   doctor: {
     value: new Set(["--policy"]),
     bool: new Set(["--json"]),
   },
   ui: {
-    value: new Set(["--port", "--host", "--policy", "--audit-log"]),
+    value: new Set(["--port", "--host", "--policy", "--audit-log", "--allow-host"]),
     bool: new Set(),
   },
   demo: { value: new Set(), bool: new Set() },
@@ -209,6 +225,8 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
+      "--default-no-pii",
     ]),
   },
   "http-proxy": {
@@ -221,6 +239,8 @@ const COMMAND_FLAGS = {
       "--audit-log",
       "--injection-threshold",
       "--block-min-rules",
+      "--allow-host",
+      "--allow-origin",
     ]),
     bool: new Set([
       "--taint-untrusted",
@@ -230,6 +250,9 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--forward-cookies",
+      "--rewrite-outbound-secrets",
+      "--default-no-pii",
     ]),
   },
   wrap: {
@@ -246,11 +269,15 @@ const COMMAND_FLAGS = {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--follow-links",
+      "--force",
+      "--rewrite-outbound-secrets",
+      "--keep-pii",
     ]),
   },
   unwrap: {
     value: new Set(["--server"]),
-    bool: new Set(["--auto", "--dry-run", "--apply"]),
+    bool: new Set(["--auto", "--dry-run", "--apply", "--follow-links", "--force"]),
   },
   init: {
     value: new Set(["--preset"]),
@@ -529,6 +556,8 @@ if (cmd === "setup") {
   const setupOpts = {
     input: process.stdin,
     output: process.stdout,
+    assumeYes: setupArgs.includes("--yes") || setupArgs.includes("-y"),
+    keepPii: setupArgs.includes("--keep-pii"),
   };
   if (setupArgs.includes("--local")) {
     setupOpts.wrapperCommand = "node";
@@ -541,6 +570,10 @@ if (cmd === "setup") {
     await runSetupWizard(setupOpts);
     process.exit(0);
   } catch (err) {
+    if (err?.code === "SETUP_NOT_INTERACTIVE") {
+      console.error(`Error: ${err.message}`);
+      process.exit(2);
+    }
     console.error(`Error: setup failed: ${err?.message || err}`);
     process.exit(2);
   }
@@ -589,6 +622,19 @@ function sanitizeReportForCli(report, showPreviews) {
     ...report,
     findings: report.findings.map(({ preview: _omitted, ...rest }) => rest),
   };
+}
+
+/** guardMcpResponse, but an over-deep input is a clean usage error (exit 2), not a crash. */
+function guardOrExit(value, opts, label) {
+  try {
+    return guardMcpResponse(value, opts);
+  } catch (err) {
+    if (err?.code === "FRAME_TOO_DEEP") {
+      console.error(`Error: ${label} is nested more than ${DEFAULT_MAX_FRAME_DEPTH} levels deep; not scanned.`);
+      process.exit(2);
+    }
+    throw err;
+  }
 }
 
 if (cmd === "scan") {
@@ -655,7 +701,7 @@ if (cmd === "scan") {
     let unsafeRecords = 0;
 
     for (const entry of parsed.records) {
-      const res = guardMcpResponse(entry.value, guardOpts);
+      const res = guardOrExit(entry.value, guardOpts, `${sourceLabel}:${entry.line}`);
       totalRedacted += res.report.secretsAndPiiRedacted;
       totalAlerts += res.report.injectionAlerts.length;
       if (!res.report.safe) unsafeRecords++;
@@ -679,7 +725,7 @@ if (cmd === "scan") {
     process.exit(aggregate.safe ? 0 : 1);
   }
 
-  const result = guardMcpResponse(parsed.data, guardOpts);
+  const result = guardOrExit(parsed.data, guardOpts, sourceLabel);
   console.log(JSON.stringify(sanitizeReportForCli(result.report, showPreviews), null, 2));
   process.exit(result.report.safe ? 0 : 1);
 }
@@ -697,6 +743,7 @@ if (cmd === "wrap" || cmd === "unwrap") {
   }
 
   let targetPaths;
+  let linkRootsByPath = new Map();
   if (autoDiscover) {
     const discovered = discoverMcpConfigs({ onlyExisting: true });
     if (discovered.length === 0) {
@@ -706,7 +753,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
       console.log('Run "mcp-guard doctor" for diagnostics, or pass a specific path: mcp-guard wrap <path/to/mcp.json> --dry-run');
       process.exit(0);
     }
+    // A symlinked config may only lead into the project (for project configs) or the user's
+    // home; anything else needs --follow-links (a cloned repo could plant such a link).
     targetPaths = discovered.map((d) => d.path);
+    linkRootsByPath = new Map(
+      discovered.map((d) => [d.path, d.scope === "project" ? [process.cwd(), homedir()] : [homedir()]])
+    );
   } else if (configPath) {
     targetPaths = [configPath];
   } else {
@@ -719,7 +771,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
   const apply = wrapArgs.includes("--apply");
   const servers = parseCommaSeparatedFlags(wrapArgs, "--server");
 
-  const transformOpts = { apply, servers };
+  const transformOpts = {
+    apply,
+    servers,
+    followLinks: wrapArgs.includes("--follow-links"),
+    force: wrapArgs.includes("--force"),
+  };
   if (cmd === "wrap") {
     const proxyFlags = [];
     const allowDomains = parseCommaSeparatedFlags(wrapArgs, "--allow-domain", { lowerCase: true });
@@ -745,10 +802,12 @@ if (cmd === "wrap" || cmd === "unwrap") {
       "--pseudonymize-pii",
       "--rehydrate-outbound-pii",
       "--redact-outbound-pii",
+      "--rewrite-outbound-secrets",
     ]) {
       if (wrapArgs.includes(boolFlag)) proxyFlags.push(boolFlag);
     }
     transformOpts.proxyFlags = proxyFlags;
+    transformOpts.codeServerNoPii = !wrapArgs.includes("--keep-pii");
 
     if (wrapArgs.includes("--local")) {
       transformOpts.wrapperCommand = "node";
@@ -759,14 +818,32 @@ if (cmd === "wrap" || cmd === "unwrap") {
     }
   }
 
-  try {
+  {
     let anyChanged = false;
+    const failures = [];
     for (const filePath of targetPaths) {
       if (targetPaths.length > 1) {
         console.log(`\n=== ${filePath} ===`);
       }
-      const res = applyMcpConfigTransform(filePath, cmd, transformOpts);
+      let res;
+      try {
+        res = applyMcpConfigTransform(filePath, cmd, {
+          ...transformOpts,
+          linkRoots: linkRootsByPath.get(filePath) ?? [process.cwd(), homedir()],
+        });
+      } catch (err) {
+        // One broken file must not stop the others from being processed (or reported).
+        failures.push(filePath);
+        console.error(`Error: ${err?.message || err}`);
+        continue;
+      }
       if (res.changed) anyChanged = true;
+      if (res.realPath) {
+        console.log(
+          `Note: ${filePath} is a symlink; the file ${apply ? "written" : "that would be written"} is ${res.realPath}` +
+            (res.linkOutsideRoots ? " (outside this project and your home: --apply needs --follow-links)." : ".")
+        );
+      }
       if (res.diff) {
         process.stdout.write(res.diff);
       }
@@ -774,24 +851,41 @@ if (cmd === "wrap" || cmd === "unwrap") {
         console.log(
           `Summary: wrapped=${res.wrapped.length} already_wrapped=${res.alreadyWrapped.length} skipped=${res.skipped.length}`
         );
+        const note = formatCodeServerNote(res.noPiiDefaulted, "--keep-pii");
+        if (note) console.log(note);
       } else {
         console.log(
           `Summary: unwrapped=${res.unwrapped.length} not_wrapped=${res.notWrapped.length} skipped=${res.skipped.length}`
         );
       }
+      if (res.commentsPreserved === true) {
+        console.log("All comments in this file are kept (only the changed command/args values are rewritten).");
+      } else if (res.commentsPreserved === false) {
+        console.log(
+          apply
+            ? `Warning: --force removed ${res.commentsLost} comment(s) from this file (the .bak keeps the original).`
+            : `Note: ${res.commentsLost} comment(s) in this file could not be kept; --apply will refuse unless you add --force.`
+        );
+      }
       if (res.applied) {
-        console.log(`Updated ${filePath} (backup saved to ${res.backupPath})`);
+        console.log(
+          `Updated ${res.realPath ? `${res.realPath} (via symlink ${filePath})` : filePath} (backup saved to ${res.backupPath})`
+        );
       }
     }
     if (!apply && anyChanged) {
       console.log("Dry run only — re-run with --apply to write changes (creates .bak backup).");
-    } else if (!anyChanged) {
+    } else if (!anyChanged && failures.length === 0) {
       console.log("No changes needed.");
     }
+    if (failures.length > 0) {
+      console.error(
+        `\n${failures.length} of ${targetPaths.length} config file(s) could not be processed and were left unchanged:`
+      );
+      for (const f of failures) console.error(`  - ${f}`);
+      process.exit(2);
+    }
     process.exit(0);
-  } catch (err) {
-    console.error(`Error: ${err?.message || err}`);
-    process.exit(2);
   }
 }
 
@@ -933,7 +1027,10 @@ function parseProxyFlags(flags) {
     auditLog,
     allowEmailDomains: allowDomains ?? undefined,
     redactPii: flags.includes("--no-pii") ? false : undefined,
+    // Written by `wrap` for filesystem/git/code servers: a default that a policy overrides.
+    defaultRedactPii: flags.includes("--default-no-pii") ? false : undefined,
     redactOutboundPii: flags.includes("--redact-outbound-pii") ? true : undefined,
+    rewriteOutboundSecrets: flags.includes("--rewrite-outbound-secrets") ? true : undefined,
     pseudonymizePii: flags.includes("--pseudonymize-pii") ? true : undefined,
     rehydrateOutboundPii: flags.includes("--rehydrate-outbound-pii") ? true : undefined,
     blockInjections: flags.includes("--block-injections") ? true : undefined,
@@ -966,6 +1063,9 @@ if (cmd === "http-proxy") {
       upstream,
       host,
       port,
+      allowedHosts: parseCommaSeparatedFlags(flags, "--allow-host", { lowerCase: true }) ?? [],
+      allowedOrigins: parseCommaSeparatedFlags(flags, "--allow-origin") ?? [],
+      forwardCookies: flags.includes("--forward-cookies"),
     });
     const shutdown = () => {
       handle.close().finally(() => process.exit(0));
@@ -991,6 +1091,7 @@ if (cmd === "http-proxy") {
       policyPath,
       auditLog,
       version: VERSION,
+      allowedHosts: parseCommaSeparatedFlags(uiArgs, "--allow-host", { lowerCase: true }) ?? [],
     });
     const shutdown = () => {
       handle.close().finally(() => process.exit(0));
