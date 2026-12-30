@@ -608,9 +608,23 @@ function resolveLinkTarget(filePath, linkRoots) {
   // Find the root the given path lies under. Every folder between that root and the file is
   // then checked, so a linked parent (`.cursor -> /elsewhere`) counts as well as a linked file,
   // while links *above* the root (macOS /tmp -> /private/tmp) are absorbed by its real form.
-  const holder = roots.find((r) => isInside(r.raw, given)) ?? roots.find((r) => isInside(r.real, given));
+  let holder = roots.find((r) => isInside(r.raw, given)) ?? roots.find((r) => isInside(r.real, given));
+  let base = holder ? (isInside(holder.raw, given) ? holder.raw : holder.real) : null;
+  if (!holder) {
+    // The path may name a root through a different link than the root itself does (root given
+    // as /private/tmp/proj, path as /tmp/proj/.cursor/mcp.json). Walk up the path's folders and
+    // take the first one whose real path is a root's real path.
+    for (let dir = dirname(given); ; dir = dirname(dir)) {
+      const real = realOrSelf(dir);
+      holder = roots.find((r) => r.real === real) ?? null;
+      if (holder) {
+        base = dir;
+        break;
+      }
+      if (dirname(dir) === dir) break;
+    }
+  }
   if (holder) {
-    const base = isInside(holder.raw, given) ? holder.raw : holder.real;
     const expected = join(holder.real, relative(base, given));
     const viaLink = realPath !== expected;
     return { realPath, viaLink, outsideRoots: viaLink && !insideAnyRoot(realPath) };
