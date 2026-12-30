@@ -74,6 +74,14 @@ for (const file of mjsFiles) {
   }
 }
 
+// 3b. npm 11 drops a bin entry whose path starts with "./" ("script name ... was invalid and
+// removed"), which published v1.1.1 without its CLI. Keep every bin path relative, without "./".
+for (const [name, target] of Object.entries(pkg.bin ?? {})) {
+  if (typeof target !== "string" || target.startsWith("./") || target.startsWith("/")) {
+    fail(`package.json bin "${name}" must be a plain relative path like "bin/mcp-guard.mjs" (got ${JSON.stringify(target)})`);
+  }
+}
+
 // 4. Executable bin shebang (LF) + cross-platform executable mode check
 const binPath = join(ROOT, "bin/mcp-guard.mjs");
 const binContent = readFileSync(binPath, "utf8");
